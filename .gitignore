@@ -39,3 +39,13 @@ groups/*
 .nanoclaw/
 
 agents-sdk-docs
+
+# Plugin runtime deps (each plugin manages its own)
+plugins/*/.venv/
+plugins/*/node_modules/
+plugins/*/__pycache__/
+plugins/*/.pnpm-store/
+# Plugin runtime data (DBs, logs — stays local)
+plugins/*/data/cpr_analytics.db*
+plugins/*/data/*.log
+plugins/*/data/health.log

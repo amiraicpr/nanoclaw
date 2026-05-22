@@ -1,0 +1,186 @@
+rss_sources:
+  - name: "kun.uz"
+    url: "https://kun.uz/news/rss"
+    language: "uz"
+    interval_minutes: 15
+
+  - name: "podrobno.uz"
+    url: "https://podrobno.uz/rss/"
+    language: "ru"
+    interval_minutes: 15
+
+web_sources:
+  - name: "gazeta.uz"
+    url: "https://gazeta.uz/ru/"
+    language: "ru"
+    interval_minutes: 30
+
+  - name: "qalampir.uz"
+    url: "https://qalampir.uz"
+    language: "uz"
+    interval_minutes: 30
+
+  - name: "daryo.uz"
+    url: "https://daryo.uz/ru"
+    language: "uz"
+    interval_minutes: 30
+
+  - name: "anhor.uz"
+    url: "https://anhor.uz"
+    language: "ru"
+    interval_minutes: 60
+
+
+
+telegram_channels:
+  - name: "Подслушано в Ташкенте"
+    username: "povtash"
+  - name: "Нетипичный Ташкент"
+    id: -1001947455221
+    username: "netipichniy_tashkent"
+  - name: "Tashkent Today"
+    id: -1002492039066
+    username: "tashkenttodayuz"
+  - name: "Kurbanoff.net"
+    id: -1001135609278
+    username: "kurbanoffnet"
+  - name: "platforma.uz"
+    id: -1001337735185
+    username: "platformauzb"
+  - name: "Пик Скартариса"
+    id: -1001688399922
+    username: "skartariss"
+  - name: "Alimoff"
+    id: -1001414713807
+    username: "nurbekalimov"
+  - name: "Эфект Макаренко"
+    username: "makarenko_channel"
+  - name: "Insider.uz"
+    username: "insider_uz"
+  - name: "Bakiroo"
+    username: "the_bakiroo"
+  - name: "Latipov"
+    username: "latipovsblog"
+  - name: "Ташкент вокруг"
+    username: "tashkentvokrug"
+  - name: "Urikguli"
+    username: "Urik_guli"
+  # Group C — official news SMI TG channels (added 2026-05-22). Overlap
+  # with Web/RSS scrapers for the same outlets, but TG often delivers faster
+  # and sometimes carries content (stories, polls) absent from the website.
+  - name: "Kun.uz TG"
+    username: "kunuzofficial"
+  - name: "Kun.uz TG (RU)"
+    username: "kunuzru"
+  - name: "Daryo TG"
+    username: "daryo"
+  - name: "Gazeta.uz TG"
+    username: "gazetauz"
+  - name: "Anhor.uz TG"
+    username: "anhoruz"
+  - name: "Qalampir.uz TG"
+    username: "qalampir"
+  - name: "Podrobno.uz TG"
+    username: "podrobno"
+  - name: "Kursiv TG"
+    username: "kursivuz"
+  - name: "Spot.uz TG"
+    username: "spotuz"
+  - name: "Bugun.uz TG"
+    username: "bugunrasmiy"
+  - name: "Tez News TG"
+    username: "teznewsuz"
+  - name: "Troll.uz TG"
+    username: "trolluz"
+  # Group D — Personal bloggers (added 2026-05-22). Opinion-stream useful
+  # for sentiment + discussions around хокимият / reforms.
+  - name: "Davletov"
+    username: "davletovuz"
+  - name: "Rasul Kusherbayev"
+    username: "Deputat_Kusherbayev"
+  - name: "Юлий Юсупов"
+    username: "yuliy_yusupov"
+  - name: "Аъзамхўжаев"
+    username: "muhrim2022"
+  - name: "Наблюдения под чинарой"
+    username: "nobody_cares_but"
+  - name: "Muxbir Daliev"
+    username: "muxbirdaliev"
+  - name: "Mufasa"
+    username: "mufasa_mh"
+  - name: "Xushnudbek"
+    username: "xushnudbek"
+  # Group B — Thematic / complaint channels (added 2026-05-22). Streams of
+  # citizen complaints, ecological, legal, consumer-rights, compromat.
+  - name: "Эколог уз"
+    username: "ecologuz"
+  - name: "Huquqiy axborot"
+    username: "huquqiyaxborot"
+  - name: "Правовая информация"
+    username: "pravoinf"
+  - name: "Kompromat.uz"
+    username: "kompromatuzb"
+  - name: "Потребитель.Уз"
+    username: "potrebitel_uz"
+  - name: "Rasmiy xabarlar"
+    username: "Rasmiy_xabarlar_Official"
+  # Found via Telegram public search 2026-05-22 — replacements for stale
+  # Manbalar.docx handles. District hokimliks (press services) and citizen
+  # district communities + Xalq Nazorati + Kapital.uz.
+  - name: "Mirobod tumani hokimligi"
+    username: "mirobod_tuman_hokimligi"
+  - name: "Shayxontohur tuman hokimligi"
+    username: "Shayxontohur"
+  - name: "Bektemir tumani hokimligi"
+    username: "bektemirhokimligi"
+  - name: "Чиланзарцы"
+    username: "Chilonzorliklar_LIVE"
+  - name: "Яшнабадский район"
+    username: "yashnobodmuloqot"
+  - name: "Мирзо-Улугбекский район"
+    username: "alyulyusha"
+  - name: "Sergeli City"
+    username: "sergelicityuz"
+  - name: "Uchtepa City"
+    username: "uchtepacityuz"
+  - name: "Bektemir Mahallalari"
+    username: "bektemir_mahallalari"
+  - name: "Xalq Nazorati"
+    username: "xalq_nazorati_rasmiy"
+  - name: "Kapital.uz"
+    username: "KPTLUZ"
+
+telegram_report:
+  chat_id: ""  # ID закрытого канала для отчётов
+
+reporter:
+  bot_token_env: "REPORTER_BOT_TOKEN"
+  chat_id: "-1003554643312"  # CPR - Tashkent Media Monitoring
+  name: "reporter"
+  description: "Репортер — саммари по хокимияту Ташкента"
+  keywords:
+    - "хокимият"
+    - "хоким"
+    - "hokimiyat"
+    - "hokim"
+    - "мэрия"
+    - "городская администрация"
+    - "Тошкент шаҳар ҳокимлиги"
+    - "ҳоким"
+    - "тошкент ҳокимияти"
+
+analysis:
+  sentiment_enabled: true
+  model: "claude-haiku-4-5"
+
+bot:
+  model: "claude-sonnet-4-20250514"
+  allowed_users:
+    - 33823108    # @shakhruz_ashirov
+    - 63043656
+    - 1841583
+
+scheduler:
+  rss_interval_minutes: 15
+  report_time: "09:00"
+  timezone: "Asia/Tashkent"

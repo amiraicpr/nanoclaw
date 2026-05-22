@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Environment (API keys, secrets)
+.env
+.env.local
+.env.*.local
+.envrc
+
+# Data (SQLite DB, logs, Telegram session)
+data/
+*.log
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.session
+*.session-journal
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude Code local
+.claude/settings.local.json
+.claude/scheduled_tasks*
+.claude/plans/
