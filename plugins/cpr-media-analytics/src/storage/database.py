@@ -334,6 +334,25 @@ def update_analysis(post_id: int, analysis: dict):
     ):
         pr_action_type = None
 
+    # Some string fields the model occasionally returns as lists (e.g.
+    # district: ["Чиланзар", "Сергели"]). SQLite can't bind a list. Coerce
+    # to a comma-joined string, drop empties, fall back to None.
+    def _flatten_str(value):
+        if value is None:
+            return None
+        if isinstance(value, list):
+            joined = ", ".join(str(v).strip() for v in value if v)
+            return joined or None
+        s = str(value).strip()
+        return s or None
+
+    city = _flatten_str(analysis.get("city"))
+    district = _flatten_str(analysis.get("district"))
+    hokimiyat_level = _flatten_str(analysis.get("hokimiyat_level"))
+    author = _flatten_str(analysis.get("author"))
+    issue_type = _flatten_str(analysis.get("issue_type"))
+    summary = _flatten_str(analysis.get("summary"))
+
     conn.execute(
         """UPDATE posts SET
             sentiment_score = ?,
@@ -366,17 +385,17 @@ def update_analysis(post_id: int, analysis: dict):
             # TypeError. None → False → 0 is the right semantic anyway.
             int(bool(analysis.get("is_negative"))),
             title_ru,
-            analysis.get("summary"),
+            summary,
             json.dumps(analysis.get("topics", []), ensure_ascii=False),
-            analysis.get("city"),
+            city,
             int(bool(analysis.get("is_tashkent_city"))),
             int(bool(analysis.get("is_tashkent_region"))),
-            analysis.get("district"),
+            district,
             int(bool(analysis.get("hokimiyat_related"))),
-            analysis.get("hokimiyat_level"),
+            hokimiyat_level,
             json.dumps(analysis.get("officials", []), ensure_ascii=False),
-            analysis.get("author"),
-            analysis.get("issue_type"),
+            author,
+            issue_type,
             json.dumps(analysis.get("topic_tags", []), ensure_ascii=False),
             int(bool(analysis.get("pr_action_required"))),
             pr_urgency,
