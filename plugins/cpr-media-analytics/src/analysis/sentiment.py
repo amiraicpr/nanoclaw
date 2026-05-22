@@ -187,7 +187,7 @@ def analyze_new_posts(model: str = "claude-haiku-4-5"):
     for post in posts:
         result = analyze_post(post, client, model)
         if result:
-            score = result.get("score", 0)
+            score = result.get("score") or 0  # null/missing → 0; protects `score < -0.3`
             label = result.get("label", "neutral")
             result["is_negative"] = score < -0.3 or label == "negative"
 
