@@ -4,5 +4,13 @@ onlyBuiltDependencies:
   - protobufjs
   - sharp
 
+patchedDependencies:
+  # @chat-adapter/telegram@4.26.0 ignores Telegram video_note (round
+  # videos) — they arrive as plain messages with no media attached.
+  # Patch from Mila adds video_note → "video" attachment extraction
+  # so downstream poll-loop transcribe.ts can transcribe them via
+  # Deepgram like regular voice messages.
+  '@chat-adapter/telegram@4.26.0': patches/@chat-adapter__telegram@4.26.0.patch
+
 pnpm:
   minimumReleaseAge: 4320
