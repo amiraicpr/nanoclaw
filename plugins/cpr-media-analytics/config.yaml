@@ -150,6 +150,25 @@ telegram_channels:
   - name: "Kapital.uz"
     username: "KPTLUZ"
 
+facebook_apify:
+  # Keyword-driven Facebook search via Apify (scraper_one/facebook-posts-search).
+  # Pay-per-result: ~$0.0025/result + ~$0.001 init per run. With 10 queries ×
+  # 10 results × 1/day ≈ $1-2/mo — well inside the $5 free credit.
+  enabled: true
+  results_per_query: 10
+  lookback_days: 2
+  queries:
+    - "хокимият Ташкент"
+    - "хоким Ташкент"
+    - "снос Ташкент"
+    - "коммуналка Ташкент"
+    - "экология Ташкент"
+    - "вырубка деревьев Ташкент"
+    - "Чиланзар хокимият"
+    - "Мирзо-Улугбек хокимият"
+    - "Юнусабад жалоба"
+    - "Tashkent hokim"
+
 telegram_report:
   chat_id: ""  # ID закрытого канала для отчётов
 

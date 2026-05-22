@@ -12,6 +12,7 @@ from src.collectors.web_scraper import collect_all_web
 # Старый Telethon-коллектор отключён — сессия отозвана Telegram'ом ("two IPs").
 # Используем userbot-bridge через @amiraicpr (MTKruto in NanoClaw).
 from src.collectors.telegram_collector_userbot import collect_all_telegram
+from src.collectors.facebook_apify import collect_facebook
 from src.analysis.sentiment import analyze_new_posts
 from src.collectors.comments import collect_all_comments
 from src.analysis.comments_analysis import analyze_all_comments
@@ -53,6 +54,13 @@ def run_collect():
         except Exception as e:
             logger.error(f"Telegram сбор упал: {e}")
 
+    new_fb = []
+    try:
+        new_fb = collect_facebook()
+        all_new.extend(new_fb)
+    except Exception as e:
+        logger.error(f"Facebook сбор упал: {e}")
+
     # Дедупликация
     dupes = find_and_mark_duplicates()
     if dupes:
@@ -68,7 +76,7 @@ def run_collect():
 
     logger.info(
         f"Собрано новых постов: {len(all_new)} "
-        f"(RSS: {len(new_rss)}, Web: {len(new_web)}, TG: {len(new_tg)}); "
+        f"(RSS: {len(new_rss)}, Web: {len(new_web)}, TG: {len(new_tg)}, FB: {len(new_fb)}); "
         f"комментариев: {new_comments}"
     )
     return all_new
