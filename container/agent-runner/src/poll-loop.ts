@@ -143,6 +143,15 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       continue;
     }
 
+    // MODULE-HOOK:transcribe-voice:start
+    try {
+      const { transcribeVoiceInMessages } = await import('./transcribe.js');
+      keep = await transcribeVoiceInMessages(keep);
+    } catch (err) {
+      log(`Voice transcription hook failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // MODULE-HOOK:transcribe-voice:end
+
     // Format messages: passthrough commands get raw text (only if the
     // provider natively handles slash commands), others get XML.
     const prompt = formatMessagesWithCommands(keep, config.provider.supportsNativeSlashCommands);

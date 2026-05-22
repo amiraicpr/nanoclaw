@@ -222,16 +222,22 @@ function formatReplyContext(replyTo: any): string {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function formatAttachments(attachments: any[] | undefined): string {
   if (!Array.isArray(attachments) || attachments.length === 0) return '';
-  const parts = attachments.map((a) => {
-    const name = a.name || a.filename || 'attachment';
-    const type = a.type || 'file';
-    const localPath = a.localPath ? `/workspace/${a.localPath}` : '';
-    const url = a.url || '';
-    if (localPath) {
-      return `[${type}: ${escapeXml(name)} — saved to ${escapeXml(localPath)}]`;
-    }
-    return url ? `[${type}: ${escapeXml(name)} (${escapeXml(url)})]` : `[${type}: ${escapeXml(name)}]`;
-  });
+  // Skip attachments already replaced inline (e.g. voice notes that
+  // transcribe.ts converted to text — no point pointing the agent at the .ogg
+  // file, that just makes it think it needs to "play" or "transcribe" it).
+  const parts = attachments
+    .filter((a) => !a.transcribed)
+    .map((a) => {
+      const name = a.name || a.filename || 'attachment';
+      const type = a.type || 'file';
+      const localPath = a.localPath ? `/workspace/${a.localPath}` : '';
+      const url = a.url || '';
+      if (localPath) {
+        return `[${type}: ${escapeXml(name)} — saved to ${escapeXml(localPath)}]`;
+      }
+      return url ? `[${type}: ${escapeXml(name)} (${escapeXml(url)})]` : `[${type}: ${escapeXml(name)}]`;
+    });
+  if (parts.length === 0) return '';
   return '\n' + parts.join('\n');
 }
 

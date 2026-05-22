@@ -1,5 +1,15 @@
 {
   "sandbox": {
     "enabled": false
+  },
+  "permissions": {
+    "allow": [
+      "Bash(launchctl print *)",
+      "Bash(onecli agents list)",
+      "Bash(onecli agents secrets *)",
+      "Bash(onecli rules list)",
+      "Bash(container ls *)",
+      "Bash(container system status)"
+    ]
   }
 }
