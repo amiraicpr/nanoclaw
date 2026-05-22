@@ -49,3 +49,8 @@ plugins/*/.pnpm-store/
 plugins/*/data/cpr_analytics.db*
 plugins/*/data/*.log
 plugins/*/data/health.log
+/scripts/wiki-backup.log
+/scripts/wiki-backup.err.log
+/plugins/cpr-media-analytics/data/dashboard.html
+/plugins/cpr-media-analytics/data/dashboard.out.log
+/plugins/cpr-media-analytics/data/dashboard.err.log
