@@ -54,12 +54,10 @@ def run_collect():
         except Exception as e:
             logger.error(f"Telegram сбор упал: {e}")
 
-    new_fb = []
-    try:
-        new_fb = collect_facebook()
-        all_new.extend(new_fb)
-    except Exception as e:
-        logger.error(f"Facebook сбор упал: {e}")
+    # Facebook collection is NOT part of the 4-hourly collect — it's
+    # paid per result via Apify and the budget only fits ~1 run/day.
+    # The com.cpr.facebook launchd job calls run_collect_facebook() once
+    # a day instead.
 
     # Дедупликация
     dupes = find_and_mark_duplicates()
@@ -76,10 +74,30 @@ def run_collect():
 
     logger.info(
         f"Собрано новых постов: {len(all_new)} "
-        f"(RSS: {len(new_rss)}, Web: {len(new_web)}, TG: {len(new_tg)}, FB: {len(new_fb)}); "
+        f"(RSS: {len(new_rss)}, Web: {len(new_web)}, TG: {len(new_tg)}); "
         f"комментариев: {new_comments}"
     )
     return all_new
+
+
+def run_collect_facebook():
+    """Собирает посты из Facebook (Apify danek/facebook-search-ppr).
+
+    Отдельная функция вместо включения в run_collect — FB-сбор платный
+    (Apify pay-per-result) и в бюджет $5/мес помещается только ~1 раз
+    в день. Вызывается отдельным launchd com.cpr.facebook.
+    """
+    init_db()
+    try:
+        results = collect_facebook()
+    except Exception as e:
+        logger.error(f"Facebook сбор упал: {e}")
+        return []
+    dupes = find_and_mark_duplicates()
+    if dupes:
+        logger.info(f"FB: найдено дубликатов: {dupes}")
+    logger.info(f"FB: собрано новых постов: {len(results)}")
+    return results
 
 
 def run_collect_rss():

@@ -33,6 +33,7 @@ from src.storage.database import (
 )
 from src.scheduler import (
     run_collect, run_collect_rss, run_collect_web, run_collect_telegram,
+    run_collect_facebook,
     run_analyze, run_collect_comments, run_analyze_comments,
     run_pipeline, run_report, run_full_monitor, run_quick_update, run_focus,
 )
@@ -73,6 +74,11 @@ def cmd_collect_web(args):
 def cmd_collect_telegram(args):
     init_db()
     _print_collected(run_collect_telegram())
+
+
+def cmd_collect_facebook(args):
+    init_db()
+    _print_collected(run_collect_facebook())
 
 
 def cmd_telegram_auth(args):
@@ -249,6 +255,7 @@ def main():
     sub.add_parser("collect-rss", help="Собрать только RSS")
     sub.add_parser("collect-web", help="Собрать только web-скрейпинг")
     sub.add_parser("collect-telegram", help="Собрать из Telegram-каналов")
+    sub.add_parser("collect-facebook", help="Собрать посты из Facebook (Apify, платный)")
     sub.add_parser("telegram-auth", help="Авторизация Telethon (один раз)")
     sub.add_parser("analyze", help="Анализ тональности")
     sub.add_parser("collect-comments", help="Собрать комментарии (gazeta.uz)")
@@ -287,6 +294,7 @@ def main():
         "collect-rss": cmd_collect_rss,
         "collect-web": cmd_collect_web,
         "collect-telegram": cmd_collect_telegram,
+        "collect-facebook": cmd_collect_facebook,
         "telegram-auth": cmd_telegram_auth,
         "collect-comments": cmd_collect_comments,
         "comments-stats": cmd_comments_stats,
