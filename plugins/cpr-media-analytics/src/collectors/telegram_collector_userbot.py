@@ -6,7 +6,7 @@
 @amiraicpr, который живёт в MTKruto StorageLocalStorage. Этот модуль вызывает
 TypeScript-скрипт через subprocess и парсит JSON.
 
-Контракт скрипта см. `~/nanoclaw/scripts/userbot-collect-for-cpr.ts`.
+Контракт скрипта см. `~/nanoclaw/plugins/telegram-userbot/scripts/collect-for-cpr.ts`.
 """
 import json
 import logging
@@ -22,7 +22,7 @@ NANOCLAW_DIR = Path(os.environ.get(
     "NANOCLAW_DIR",
     os.path.expanduser("~/nanoclaw"),
 ))
-SCRIPT = NANOCLAW_DIR / "scripts" / "userbot-collect-for-cpr.ts"
+SCRIPT = NANOCLAW_DIR / "plugins" / "telegram-userbot" / "scripts" / "collect-for-cpr.ts"
 
 
 def collect_all_telegram(channels: list[dict]) -> list[dict]:
