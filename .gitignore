@@ -54,3 +54,10 @@ plugins/*/data/health.log
 /plugins/cpr-media-analytics/data/dashboard.html
 /plugins/cpr-media-analytics/data/dashboard.out.log
 /plugins/cpr-media-analytics/data/dashboard.err.log
+
+# plane-mcp runtime
+plane-mcp/.env
+plane-mcp/node_modules/
+plane-mcp/bun.lock
+plane-mcp/plane-mcp.out.log
+plane-mcp/plane-mcp.err.log

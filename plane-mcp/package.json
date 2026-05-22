@@ -1,0 +1,19 @@
+{
+  "name": "plane-mcp",
+  "version": "0.1.0",
+  "description": "MCP server exposing Plane (project management) workspace via tools. Per-clone install, one server per nanoclaw.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "dev": "bun run --watch src/index.ts",
+    "typecheck": "bun tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.0",
+    "typescript": "^5.4.0"
+  }
+}
