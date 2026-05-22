@@ -1,0 +1,59 @@
+# ════════════════════════════════════════════════════════════════════════════
+# scanner.service — telegram-userbot systemd template (Linux).
+# EDIT BEFORE USE:
+#   1. Replace every <NANOCLAW_ROOT> with the absolute path on the host.
+#   2. Replace <RUN_USER> with the unprivileged user the scanner should run
+#      as. Do NOT run as root.
+#   3. (Optional) Override TELEGRAM_FOLDER_NAME if you use something other
+#      than 'NEWS' as your channel-scanning folder name.
+#   4. Set TELEGRAM_API_ID, TELEGRAM_API_HASH (and DEEPGRAM_API_KEY) below —
+#      Keychain doesn't apply on Linux.
+# Install:
+#   sudo cp this_file /etc/systemd/system/telegram-scanner.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now telegram-scanner.service
+#   journalctl -u telegram-scanner.service -f
+# ════════════════════════════════════════════════════════════════════════════
+
+[Unit]
+Description=Telegram-userbot MCP server + voice/document bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<RUN_USER>
+Group=<RUN_USER>
+WorkingDirectory=<NANOCLAW_ROOT>/telegram-scanner
+
+# Environment
+Environment="TELEGRAM_SESSION_PATH=<NANOCLAW_ROOT>/telegram-scanner/data/telegram"
+Environment="TELEGRAM_FOLDER_NAME=NEWS"
+Environment="NANOCLAW_REPO=<NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw"
+Environment="NANOCLAW_GROUP_FOLDER=telegram_main"
+
+# Credentials — replace with your real values, or load from EnvironmentFile.
+Environment="TELEGRAM_API_ID=00000000"
+Environment="TELEGRAM_API_HASH=replace_me"
+# Environment="DEEPGRAM_API_KEY=replace_me"
+
+# OR (preferred) put credentials in a 0600 file and reference it:
+# EnvironmentFile=/etc/telegram-scanner.env
+
+ExecStart=<NANOCLAW_ROOT>/telegram-scanner/.venv/bin/python3.12 <NANOCLAW_ROOT>/telegram-scanner/server.py http
+
+Restart=always
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=<NANOCLAW_ROOT>/telegram-scanner/data
+PrivateTmp=true
+
+# Logging
+StandardOutput=append:<NANOCLAW_ROOT>/telegram-scanner/data/server.log
+StandardError=append:<NANOCLAW_ROOT>/telegram-scanner/data/server.err.log
+
+[Install]
+WantedBy=multi-user.target

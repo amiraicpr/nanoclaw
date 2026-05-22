@@ -1,0 +1,56 @@
+# ────────────────────────────────────────────────────────────────────────────
+# Annotated tenant config.
+#
+# Save as `tenants/<INSTALL_NAME>.toml` next to server.py. One file per
+# NanoClaw install. The bridge auto-loads every *.toml at startup and
+# refreshes the supergroup index every 15 min.
+#
+# Reference example: ~/nanoclaw/telegram-scanner/tenants/mila.toml (commit dd4d3fc)
+# ────────────────────────────────────────────────────────────────────────────
+
+[install]
+# Identifier — appears in log lines, used for the per-tenant Deepgram cache
+# key, and for collision warnings when two tenants claim the same chat_id.
+name = "<INSTALL_NAME>"
+
+# Path to the install's central SQLite. Read-only — the bridge opens with
+# `mode=ro` so it can't accidentally lock the file.
+# NanoClaw v2 default: <NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw/data/v2.db
+db_path = "<NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw/data/v2.db"
+
+# Optional: path to the install's .env. Used to source DEEPGRAM_API_KEY if
+# it's not in the process env or macOS Keychain. Safe to leave blank if
+# you set the key globally.
+env_path = "<NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw/.env"
+
+# Where to POST the synthetic Bot API Updates. Default NanoClaw bot port
+# is 3000 — increment for additional installs on the same host (3001, ...).
+webhook_url = "http://localhost:3000/webhook/telegram"
+
+# Where to save downloaded attachments. Must be on a host path that the
+# install's agent containers mount as /workspace/global/wiki/cache/document-bridge
+# (or similar) — otherwise the agent can't read the file by the path
+# embedded in the relayed message.
+cache_dir = "<NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw/groups/telegram_main/wiki/cache/document-bridge"
+
+# Numeric user_id of the install's bot. Used to drop echoes of the bot's
+# own outbound voice messages (when Telethon sees them via the userbot
+# view of the same chat). Run https://api.telegram.org/bot<TOKEN>/getMe
+# once to get this.
+bot_user_id = 0000000000
+
+[supergroups]
+# When true, read db_path on startup + every 15 min for supergroup chat_ids.
+# When false (or db_path missing), use only the explicit chat_ids list below.
+auto_discover = true
+
+# Optional explicit list — unioned with auto-discovered ids when both are set.
+# Useful for development (point at a single chat) or when your install
+# isn't NanoClaw and there's no DB to query.
+# chat_ids = [-1003111111111, -1003222222222]
+
+# ────────────────────────────────────────────────────────────────────────────
+# Optional hardening — see installation/05-security.md
+# ────────────────────────────────────────────────────────────────────────────
+# sender_allowlist = [99999999]   # Only relay events from these user_ids
+# bridge_token = "..."            # Shared secret if webhook_url is non-loopback

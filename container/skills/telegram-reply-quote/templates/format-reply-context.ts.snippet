@@ -1,0 +1,29 @@
+// File: container/agent-runner/src/formatter.ts
+// Location: drop-in replacement for an existing formatReplyContext function.
+
+/**
+ * Render the quoted original inside the <message> body.
+ *
+ * Bot API 7.0+ quote handling: when the user selected a fragment of the
+ * original message at reply time (Telegram "select text → reply" gesture),
+ * `replyTo.quote` carries that exact fragment. We render the quote
+ * — that's the bit the user actually wanted attention drawn to —
+ * and tag the element with `type="selected"` so the agent knows it's a
+ * fragment, not the whole message. Falls back to full `text` when no
+ * quote was selected.
+ *
+ * No truncation (let the prompt-budget owner handle that further up).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function formatReplyContext(replyTo: any): string {
+  if (!replyTo) return '';
+  const sender = replyTo.sender;
+  if (!sender) return '';
+  const quote = typeof replyTo.quote === 'string' ? replyTo.quote.trim() : '';
+  if (quote) {
+    return `\n  <quoted_message from="${escapeXml(sender)}" type="selected">${escapeXml(quote)}</quoted_message>\n`;
+  }
+  const text = replyTo.text;
+  if (!text) return '';
+  return `\n  <quoted_message from="${escapeXml(sender)}">${escapeXml(text)}</quoted_message>\n`;
+}

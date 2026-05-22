@@ -1,0 +1,13 @@
+{
+  "_comment": "Paste mcpServers.wiki into each groups/<g>/container.json that should have wiki access. Replace {{PORT}} and {{TOKEN}} with values from your install. {{AGENT_ID}} = folder name of that group, e.g. 'telegram_main', 'telegram_inbox'.",
+  "mcpServers": {
+    "wiki": {
+      "type": "http",
+      "url": "http://192.168.64.1:{{PORT}}",
+      "headers": {
+        "X-Agent-Id": "{{AGENT_ID}}",
+        "Authorization": "Bearer {{TOKEN}}"
+      }
+    }
+  }
+}

@@ -1,0 +1,1470 @@
+# ════════════════════════════════════════════════════════════════════════════
+# server.py — telegram-userbot skill template
+# EDIT BEFORE USE:
+#   1. Search for `<HOST_USER>` and replace with your macOS / Linux username.
+#      (Only needed if you use macOS Keychain for credentials. Linux users
+#      should also replace the `_kc_get(...)` calls — see installation docs.)
+#   2. The `NANOCLAW_REPO` env-var default below assumes a NanoClaw install
+#      layout. If you're not running NanoClaw, set `NANOCLAW_REPO` in your
+#      launchd plist / systemd unit, or just always pass `image_base64` to
+#      image-accepting tools so no host-side path translation is needed.
+#   3. Drop a `metrics.py` stub next to this file — see
+#      installation/04-troubleshooting.md issue #2.
+# Provenance: ~/nanoclaw/telegram-scanner/server.py (origin commits 2b1429c,
+#             8cd0d00, 4c545a7, 414923e, bf500ba, d09e3d4).
+# ════════════════════════════════════════════════════════════════════════════
+"""Telegram Scanner MCP Server — reads channels from a Telegram folder and exposes them as tools."""
+
+import asyncio
+import os
+import re
+import json
+import logging
+import subprocess
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+
+def _kc_get(name: str) -> str:
+    """Read a generic-password secret from macOS Keychain (service prefix: nanoclaw-)."""
+    out = subprocess.run(
+        ["security", "find-generic-password",
+         "-a", os.environ.get("USER", "<HOST_USER>"),
+         "-s", f"nanoclaw-{name}", "-w"],
+        capture_output=True, text=True, check=False,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"Keychain secret 'nanoclaw-{name}' not found: {out.stderr.strip()}")
+    return out.stdout.strip()
+
+
+def _tg_to_telethon_markdown(text: str) -> str:
+    """Convert Telegram Bot API-style markdown to Telethon's dialect.
+
+    Bot API:  *bold*    _italic_    `code`   [text](url)
+    Telethon: **bold**  __italic__  `code`   [text](url)
+
+    Preserves code spans and fenced code blocks (no replacements inside).
+    """
+    if not text:
+        return text
+    # Split by code regions (keep delimiters) so we can skip them.
+    parts = re.split(r'(```[\s\S]*?```|`[^`\n]*`)', text)
+    for i in range(len(parts)):
+        if i % 2 == 1:  # code part — leave untouched
+            continue
+        # Bold: single * around non-empty text, not adjacent to another *
+        parts[i] = re.sub(
+            r'(?<![*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![*\w])',
+            r'**\1**',
+            parts[i],
+        )
+        # Italic: single _ around non-empty text, not adjacent to another _
+        parts[i] = re.sub(
+            r'(?<![_\w])_(?!\s)([^_\n]+?)(?<!\s)_(?![_\w])',
+            r'__\1__',
+            parts[i],
+        )
+    return ''.join(parts)
+
+from telethon import TelegramClient
+from telethon.tl.types import Message, DialogFilter, DialogFilterDefault
+from mcp.server.fastmcp import FastMCP
+
+import metrics
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("telegram-scanner")
+
+
+def _resolve_host_path(p: str) -> str:
+    """Translate container-side paths to host paths.
+
+    /workspace/global/...         → <NANOCLAW_REPO>/groups/global/...
+    /workspace/group/...          → <NANOCLAW_REPO>/groups/<NANOCLAW_GROUP_FOLDER>/...
+
+    Other paths returned unchanged. Existence is NOT checked here — callers
+    that need to validate should `os.path.exists(translated)` themselves.
+    """
+    nanoclaw_repo = os.environ.get("NANOCLAW_REPO", "<NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw")
+    if p.startswith("/workspace/global/"):
+        return p.replace("/workspace/global/", f"{nanoclaw_repo}/groups/global/", 1)
+    if p.startswith("/workspace/group/"):
+        group_folder = os.environ.get("NANOCLAW_GROUP_FOLDER", "telegram_main")
+        suffix = p[len("/workspace/group/"):]
+        return os.path.join(nanoclaw_repo, "groups", group_folder, suffix)
+    return p
+
+# Config: secrets from Keychain (env override allowed for local dev/tests).
+API_ID = int(os.environ.get("TELEGRAM_API_ID") or _kc_get("telegram-api-id"))
+API_HASH = os.environ.get("TELEGRAM_API_HASH") or _kc_get("telegram-api-hash")
+SESSION_PATH = os.environ.get("TELEGRAM_SESSION_PATH", str(Path(__file__).parent / "data" / "telegram"))
+FOLDER_NAME = os.environ.get("TELEGRAM_FOLDER_NAME", "NEWS")
+
+TZ_TASHKENT = timezone(timedelta(hours=5))
+
+mcp = FastMCP("telegram-scanner", host="0.0.0.0", port=3002)
+_client: TelegramClient | None = None
+
+
+async def get_client() -> TelegramClient:
+    global _client
+    if _client is None or not _client.is_connected():
+        _client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+        await _client.start()
+        logger.info("Telegram client connected")
+    return _client
+
+
+def format_message(msg: Message, chat) -> dict:
+    """Convert Telethon Message to a dict."""
+    text = msg.text or msg.raw_text or ""
+    url = ""
+    if hasattr(chat, "username") and chat.username:
+        url = f"https://t.me/{chat.username}/{msg.id}"
+
+    published = ""
+    if msg.date:
+        published = msg.date.astimezone(TZ_TASHKENT).strftime("%Y-%m-%d %H:%M")
+
+    return {
+        "channel": getattr(chat, "title", str(chat.id)),
+        "text": text,
+        "url": url,
+        "date": published,
+        "views": getattr(msg, "views", None),
+        "forwards": getattr(msg, "forwards", None),
+    }
+
+
+async def get_folder_channels(client: TelegramClient, folder_name: str) -> list:
+    """Get channels from a specific Telegram folder by name."""
+    from telethon.tl.functions.messages import GetDialogFiltersRequest
+    try:
+        result = await client(GetDialogFiltersRequest())
+        dialog_filters = result.filters if hasattr(result, "filters") else result
+    except Exception as e:
+        logger.error(f"Failed to get dialog filters: {e}")
+        return []
+
+    target_filter = None
+    for f in dialog_filters:
+        if isinstance(f, DialogFilterDefault):
+            continue
+        title = getattr(f, "title", "")
+        # title can be a TextWithEntities object
+        if hasattr(title, "text"):
+            title = title.text
+        if title.upper() == folder_name.upper():
+            target_filter = f
+            break
+
+    if not target_filter:
+        return []
+
+    # Extract peer IDs from the filter
+    channel_ids = []
+    for peer in getattr(target_filter, "include_peers", []):
+        if hasattr(peer, "channel_id"):
+            channel_ids.append(peer.channel_id)
+        elif hasattr(peer, "chat_id"):
+            channel_ids.append(peer.chat_id)
+
+    # Resolve entities
+    channels = []
+    dialogs = await client.get_dialogs(limit=None)
+    for dialog in dialogs:
+        entity = dialog.entity
+        eid = getattr(entity, "id", None)
+        if eid in channel_ids:
+            channels.append(entity)
+
+    return channels
+
+
+@mcp.tool()
+@metrics.track("list_channels")
+async def list_channels() -> str:
+    """List all channels in the NEWS Telegram folder. Returns channel names and subscriber counts."""
+    client = await get_client()
+    channels = await get_folder_channels(client, FOLDER_NAME)
+
+    if not channels:
+        return f"Folder '{FOLDER_NAME}' not found or empty. Create a folder named '{FOLDER_NAME}' in Telegram and add channels to it."
+
+    result = []
+    for ch in channels:
+        username = getattr(ch, "username", None) or "private"
+        title = getattr(ch, "title", "Unknown")
+        participants = getattr(ch, "participants_count", "?")
+        result.append(f"• {title} (@{username}) — {participants} subscribers")
+
+    return f"Channels in '{FOLDER_NAME}' folder ({len(channels)}):\n" + "\n".join(result)
+
+
+def _normalize_chat_id(raw: str):
+    """Accept formats: '-1003836913851' / 'tg:-1003836913851' / '3836913851' (peer_id, will add -100 prefix).
+
+    Returns int suitable for Telethon get_entity().
+    """
+    raw = raw.strip()
+    if raw.startswith("tg:"):
+        raw = raw[3:]
+    n = int(raw)
+    # If positive 10+ digit peer_id (typical supergroup peer), add -100 prefix
+    if n > 0 and n >= 1_000_000_000:
+        n = -1000000000000 - n  # -100<peer> form
+    return n
+
+
+@mcp.tool()
+@metrics.track("get_messages")
+async def get_messages(
+    channel_username: str = "",
+    chat_id: str = "",
+    limit: int = 20,
+    hours: int = 24,
+) -> str:
+    """Get recent messages from a channel/group.
+
+    Args:
+        channel_username: Channel @username (without @). For PUBLIC channels.
+        chat_id: Direct chat_id (e.g. '-1003836913851' or 'tg:-1003836913851' or peer_id '3836913851').
+                  Use for PRIVATE groups/supergroups where userbot is a member. Bypasses NEWS folder filter.
+        limit: Max messages per channel (default 20).
+        hours: Only messages from last N hours (default 24).
+
+    Resolution priority: chat_id > channel_username > NEWS folder fallback.
+    """
+    client = await get_client()
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+
+    if chat_id:
+        # Direct chat_id — bypass folder filter, read any chat userbot is in
+        try:
+            normalized = _normalize_chat_id(chat_id)
+            entity = await client.get_entity(normalized)
+        except Exception as e:
+            return f"Chat not found or no access: {chat_id} — {e}. Userbot must be a member of this chat."
+        channels = [entity]
+    elif channel_username:
+        # Single channel by @username
+        try:
+            entity = await client.get_entity(channel_username)
+        except Exception as e:
+            return f"Channel not found: {channel_username} — {e}"
+        channels = [entity]
+    else:
+        # All channels from NEWS folder (legacy default)
+        channels = await get_folder_channels(client, FOLDER_NAME)
+        if not channels:
+            return f"Folder '{FOLDER_NAME}' not found or empty."
+
+    all_messages = []
+    for ch in channels:
+        try:
+            async for msg in client.iter_messages(ch, limit=limit):
+                if msg.date and msg.date < cutoff:
+                    break
+                text = msg.text or msg.raw_text or ""
+                if len(text) < 10:
+                    continue
+                all_messages.append(format_message(msg, ch))
+        except Exception as e:
+            all_messages.append({"channel": getattr(ch, "title", "?"), "text": f"[Error: {e}]", "url": "", "date": "", "views": None, "forwards": None})
+
+    if not all_messages:
+        return f"No messages in the last {hours} hours."
+
+    # Sort by date descending
+    all_messages.sort(key=lambda m: m["date"], reverse=True)
+
+    lines = []
+    for m in all_messages:
+        views = f" | {m['views']} views" if m.get("views") else ""
+        preview = m["text"][:300].replace("\n", " ")
+        lines.append(f"[{m['date']}] {m['channel']}{views}\n{preview}\n{m['url']}\n")
+
+    return f"Messages ({len(all_messages)}):\n\n" + "\n".join(lines)
+
+
+@mcp.tool()
+@metrics.track("search_messages")
+async def search_messages(
+    query: str,
+    chat_id: str = "",
+    channel_username: str = "",
+    hours: int = 72,
+    limit: int = 50,
+) -> str:
+    """Search messages by keyword.
+
+    Args:
+        query: Search keyword(s) — case insensitive.
+        chat_id: Limit search to a specific chat (e.g. '-1003836913851' or 'tg:-1003836913851').
+                  Bypasses NEWS folder filter. Userbot must be a member.
+        channel_username: Limit search to a specific public channel (@username, without @).
+        hours: Search window in hours (default 72 = 3 days).
+        limit: Max messages per channel to scan (default 50).
+
+    Resolution: chat_id > channel_username > NEWS folder (default).
+    """
+    client = await get_client()
+
+    if chat_id:
+        try:
+            normalized = _normalize_chat_id(chat_id)
+            entity = await client.get_entity(normalized)
+        except Exception as e:
+            return f"Chat not found or no access: {chat_id} — {e}"
+        channels = [entity]
+    elif channel_username:
+        try:
+            entity = await client.get_entity(channel_username)
+        except Exception as e:
+            return f"Channel not found: {channel_username} — {e}"
+        channels = [entity]
+    else:
+        channels = await get_folder_channels(client, FOLDER_NAME)
+        if not channels:
+            return f"Folder '{FOLDER_NAME}' not found or empty."
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    query_lower = query.lower()
+    matches = []
+
+    for ch in channels:
+        try:
+            async for msg in client.iter_messages(ch, limit=limit):
+                if msg.date and msg.date < cutoff:
+                    break
+                text = msg.text or msg.raw_text or ""
+                if query_lower in text.lower():
+                    matches.append(format_message(msg, ch))
+        except Exception as e:
+            logger.error(f"Search error in {getattr(ch, 'title', '?')}: {e}")
+
+    if not matches:
+        return f"No messages matching '{query}' in the last {hours} hours."
+
+    matches.sort(key=lambda m: m["date"], reverse=True)
+
+    lines = []
+    for m in matches:
+        preview = m["text"][:300].replace("\n", " ")
+        lines.append(f"[{m['date']}] {m['channel']}\n{preview}\n{m['url']}\n")
+
+    return f"Found {len(matches)} messages matching '{query}':\n\n" + "\n".join(lines)
+
+
+@mcp.tool()
+@metrics.track("set_bot_avatar")
+async def set_bot_avatar(bot_username: str, image_path: str) -> str:
+    """Set a Telegram bot's profile photo. Requires the bot to be owned by the authenticated account.
+
+    Args:
+        bot_username: Bot username (with or without @), e.g. 'mybot' or '@mybot'.
+        image_path: Absolute path to the avatar image file (JPEG/PNG, ideally 640x640).
+    """
+    import os
+    if not os.path.exists(image_path):
+        return f"File not found: {image_path}"
+
+    client = await get_client()
+
+    try:
+        from telethon.tl.functions.photos import UploadProfilePhotoRequest
+        from telethon.tl.types import InputPeerUser
+
+        # Resolve bot entity
+        username = bot_username.lstrip("@")
+        bot_entity = await client.get_entity(username)
+
+        # Upload the file
+        file = await client.upload_file(image_path)
+
+        # Set profile photo for the bot (using bot flag in MTProto)
+        result = await client(UploadProfilePhotoRequest(
+            bot=bot_entity,
+            file=file,
+        ))
+
+        return f"Avatar set for @{username}. Photo ID: {result.photo.id}"
+    except Exception as e:
+        return f"Failed to set avatar for @{bot_username}: {e}. Try manually via @BotFather /setuserpic"
+
+
+@mcp.tool()
+@metrics.track("publish_to_channel")
+async def publish_to_channel(
+    channel: str,
+    text: str,
+    image_path: str = "",
+    image_base64: str = "",
+    disable_notification: bool = False,
+    schedule_date: str = "",
+    message_thread_id: int = 0,
+) -> str:
+    """Publish a post to a Telegram channel/group via the authenticated userbot account.
+    Requires the account to be an admin of the channel with post permission.
+
+    Args:
+        channel: Channel username (with or without @) or numeric id, e.g. 'ashotonline'.
+        text: Post text. Supports Markdown (parse_mode='md'): *bold*, _italic_, `code`, [link](url).
+              Max 4096 chars for text-only; 1024 chars if image is attached (Telegram caption limit).
+        image_path: Optional absolute path to an image file on the server's local filesystem.
+                    Note: telegram-scanner runs on the host, NOT in the nanoclaw container —
+                    so `/workspace/group/...` paths (from inside a container) will fail here.
+                    Prefer `image_base64` from containerised callers.
+        image_base64: Optional image content as base64 string (JPEG/PNG). Callers inside
+                      nanoclaw containers should read their file and pass base64 — avoids
+                      the filesystem-isolation issue of `image_path`.
+        disable_notification: If True, publishes silently (no push notification to subscribers).
+        schedule_date: Optional ISO UTC datetime string (e.g. '2026-04-24T08:00:00Z') to
+                       schedule the post natively on Telegram servers. Post will appear in
+                       the channel's Scheduled Messages list. If omitted, post goes out now.
+        message_thread_id: Optional forum topic id (Telegram supergroup with topics enabled).
+                       When non-zero, the post lands in that topic instead of General.
+                       Use `list_forum_topics(channel)` to discover topic ids in a chat.
+
+    Returns: Success message with post URL, or error description.
+    """
+    client = await get_client()
+    try:
+        username = channel.lstrip("@")
+        entity = await client.get_entity(username)
+
+        # Convert Telegram Bot API-style Markdown (single `*bold*`, `_italic_`)
+        # into Telethon's Markdown dialect (`**bold**`, `__italic__`). Mila's
+        # group prompts teach Bot API style since humans read it daily, but
+        # Telethon's default parser expects the GitHub-flavoured double-marker
+        # form. Without this conversion, `*bold*` renders as literal asterisks
+        # in the published post. Leaves code spans intact.
+        text = _tg_to_telethon_markdown(text)
+
+        # Parse schedule_date if provided — Telethon accepts datetime with tz
+        schedule_dt = None
+        if schedule_date:
+            try:
+                schedule_dt = datetime.fromisoformat(
+                    schedule_date.replace("Z", "+00:00")
+                )
+                if schedule_dt.tzinfo is None:
+                    schedule_dt = schedule_dt.replace(tzinfo=timezone.utc)
+            except Exception as e:
+                return f"Invalid schedule_date '{schedule_date}': {e}"
+
+        file_arg = None
+        if image_base64:
+            import base64, io
+            # Accept both standard and URL-safe base64; tolerate missing padding
+            # and surrounding whitespace/newlines that JSON-over-MCP can introduce.
+            cleaned = "".join(image_base64.split())
+            cleaned = cleaned.replace("-", "+").replace("_", "/")
+            cleaned += "=" * (-len(cleaned) % 4)
+            try:
+                raw = base64.b64decode(cleaned, validate=False)
+            except Exception as e:
+                return f"Invalid image_base64: {e}"
+            buf = io.BytesIO(raw)
+            buf.name = "image.jpg"
+            file_arg = buf
+        elif image_path:
+            translated = _resolve_host_path(image_path)
+            if not os.path.exists(translated):
+                hint = ""
+                if image_path.startswith("/workspace/group/") and not os.environ.get("NANOCLAW_GROUP_FOLDER"):
+                    hint = (
+                        "\nHint: /workspace/group/ resolves via NANOCLAW_GROUP_FOLDER "
+                        "(default 'telegram_main'). For shared assets use "
+                        "/workspace/global/ instead — it's auto-translated unconditionally."
+                    )
+                return f"Image file not found: {image_path} (tried: {translated}).{hint}"
+            file_arg = translated
+
+        # Common kwargs for both send paths
+        send_kwargs = {
+            "parse_mode": "md",
+            "silent": disable_notification,
+        }
+        if schedule_dt is not None:
+            send_kwargs["schedule"] = schedule_dt
+        if message_thread_id and message_thread_id > 0:
+            # Telethon expresses "post into forum topic N" via reply_to=<topic_root_msg_id>.
+            # For top-level posts in a topic, the topic root id IS the message_thread_id.
+            send_kwargs["reply_to"] = int(message_thread_id)
+
+        if file_arg is not None:
+            msg = await client.send_file(
+                entity,
+                file_arg,
+                caption=text,
+                **send_kwargs,
+            )
+        else:
+            msg = await client.send_message(
+                entity,
+                text,
+                link_preview=True,
+                **send_kwargs,
+            )
+
+        scheduled_tag = ""
+        if schedule_dt is not None:
+            scheduled_tag = f" (scheduled for {schedule_dt.isoformat()})"
+        ch_username = getattr(entity, "username", None)
+        post_url = f"https://t.me/{ch_username}/{msg.id}{scheduled_tag}" if ch_username else f"Message ID: {msg.id}{scheduled_tag}"
+        return f"Published to @{ch_username or username}. {post_url}"
+    except Exception as e:
+        return f"Failed to publish to {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("list_forum_topics")
+async def list_forum_topics(channel: str, limit: int = 100) -> str:
+    """List forum topics in a Telegram supergroup with topics enabled.
+
+    Use this BEFORE publish_to_channel(message_thread_id=...) so you know which
+    topic id to target. Works for any supergroup where the authenticated userbot
+    is a member (admin not required for reading topics).
+
+    Args:
+        channel: Channel @username, numeric chat id (negative for groups), or
+                 invite-link slug. Examples: 'ashotonline', -1003836913851,
+                 't.me/c/3836913851'.
+        limit:   Max topics to return. Default 100 (Telegram caps at ~200/page).
+
+    Returns:
+        JSON string: {"chat_id":..., "chat_title":..., "is_forum":bool,
+                      "topics":[{"id":int, "title":str, "hidden":bool,
+                                 "closed":bool, "top_message":int|null,
+                                 "from_user_id":int|null,
+                                 "icon_emoji":str|null}]}
+        On error: {"error":"..."}.
+
+    Note: Telegram's "General" topic always has id=1. Other topics have ids
+    assigned at creation (e.g. 142, 143, ...). To post into a topic, pass its
+    id as message_thread_id in publish_to_channel.
+    """
+    try:
+        from telethon.tl.functions.messages import GetForumTopicsRequest
+    except ImportError as e:
+        return json.dumps({"error": f"telethon missing GetForumTopicsRequest: {e}"})
+
+    client = await get_client()
+    try:
+        username_or_id = channel.lstrip("@") if channel.startswith("@") else channel
+        # try int first (chat_id), fallback username
+        try:
+            entity = await client.get_entity(int(channel))
+        except (ValueError, TypeError):
+            entity = await client.get_entity(username_or_id)
+
+        is_forum = bool(getattr(entity, "forum", False))
+        if not is_forum:
+            return json.dumps({
+                "chat_id": getattr(entity, "id", None),
+                "chat_title": getattr(entity, "title", None),
+                "is_forum": False,
+                "topics": [],
+                "note": "Chat is not in forum mode — no topics, all posts go to flat timeline."
+            }, ensure_ascii=False)
+
+        res = await client(GetForumTopicsRequest(
+            peer=entity,
+            offset_date=0,
+            offset_id=0,
+            offset_topic=0,
+            limit=max(1, min(int(limit), 200)),
+            q="",
+        ))
+
+        topics_out = []
+        for t in res.topics:
+            topics_out.append({
+                "id": getattr(t, "id", None),
+                "title": getattr(t, "title", None),
+                "hidden": bool(getattr(t, "hidden", False)),
+                "closed": bool(getattr(t, "closed", False)),
+                "top_message": getattr(t, "top_message", None),
+                "from_user_id": getattr(t, "from_id", None) and getattr(t.from_id, "user_id", None),
+                "icon_emoji": getattr(t, "icon_emoji_id", None) and str(t.icon_emoji_id),
+            })
+
+        # Sort: General (id=1) first, then by id ascending
+        topics_out.sort(key=lambda x: (0 if x["id"] == 1 else 1, x["id"] or 0))
+
+        return json.dumps({
+            "chat_id": getattr(entity, "id", None),
+            "chat_title": getattr(entity, "title", None),
+            "is_forum": True,
+            "topic_count": len(topics_out),
+            "topics": topics_out,
+        }, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to list topics for {channel}: {e}"})
+
+
+@mcp.tool()
+@metrics.track("set_chat_photo")
+async def set_chat_photo(channel: str, image_path: str = "", image_base64: str = "") -> str:
+    """Set the profile photo for a Telegram supergroup / channel.
+
+    Requires the authenticated userbot to be admin with "Change group info"
+    permission in the target chat. Container-side callers should prefer
+    image_base64 to avoid filesystem-isolation issues (host vs container
+    paths) — see image_path warning below.
+
+    Args:
+        channel:     Channel @username, numeric chat id, or invite-link slug.
+                     Example: -1003952207901, "ashotonline", or "@mychat".
+        image_path:  Absolute path to PNG/JPEG image on the SERVER (host)
+                     filesystem. Note: telegram-scanner runs on the host, NOT
+                     inside nanoclaw container — so /workspace/* paths from
+                     a container will fail. Prefer image_base64 from
+                     containerised callers (Mila uses image_base64 in core
+                     skills like publish_to_channel for the same reason).
+        image_base64: PNG/JPEG content as base64 string. Use this from
+                     containerised callers — no filesystem-translation needed.
+
+    Returns: JSON string with status + chat title, or error description.
+    """
+    if not image_path and not image_base64:
+        return json.dumps({"error": "image_path or image_base64 is required"})
+
+    try:
+        from telethon.tl.functions.channels import EditPhotoRequest
+        from telethon.tl.functions.messages import EditChatPhotoRequest
+        from telethon.tl.types import InputChatUploadedPhoto, Channel, Chat
+    except ImportError as e:
+        return json.dumps({"error": f"telethon import failed: {e}"})
+
+    client = await get_client()
+    try:
+        # Resolve entity (numeric int wins, then username)
+        try:
+            entity = await client.get_entity(int(channel))
+        except (ValueError, TypeError):
+            entity = await client.get_entity(channel.lstrip("@"))
+
+        # Prepare uploaded photo file
+        if image_base64:
+            import base64, io
+            cleaned = "".join(image_base64.split()).replace("-", "+").replace("_", "/")
+            cleaned += "=" * (-len(cleaned) % 4)
+            try:
+                raw = base64.b64decode(cleaned, validate=False)
+            except Exception as e:
+                return json.dumps({"error": f"Invalid image_base64: {e}"})
+            buf = io.BytesIO(raw)
+            buf.name = "chat-photo.png"
+            uploaded = await client.upload_file(buf)
+        else:
+            translated = _resolve_host_path(image_path)
+            if not os.path.exists(translated):
+                return json.dumps({
+                    "error": f"Image file not found: {image_path} (resolved: {translated}). "
+                             f"Containers should pass image_base64 — /workspace paths don't exist on host."
+                })
+            uploaded = await client.upload_file(translated)
+
+        # EditPhotoRequest works on Channel (supergroups + channels);
+        # EditChatPhotoRequest is for the legacy "basic group" (no -100 prefix).
+        if isinstance(entity, Channel):
+            await client(EditPhotoRequest(
+                channel=entity,
+                photo=InputChatUploadedPhoto(file=uploaded),
+            ))
+        elif isinstance(entity, Chat):
+            await client(EditChatPhotoRequest(
+                chat_id=entity.id,
+                photo=InputChatUploadedPhoto(file=uploaded),
+            ))
+        else:
+            return json.dumps({"error": f"Entity type {type(entity).__name__} not supported (need Channel or Chat)"})
+
+        return json.dumps({
+            "status": "ok",
+            "chat_id": getattr(entity, "id", None),
+            "chat_title": getattr(entity, "title", None),
+            "note": "Profile photo updated. Visible in clients within seconds; cached avatars may take longer.",
+        }, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to set chat photo: {type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+@metrics.track("publish_story")
+async def publish_story(text: str, image_path: str = "") -> str:
+    """Publish a Telegram Story from the authenticated userbot account.
+    Note: Stories require Telegram Premium on the account.
+
+    Args:
+        text: Story caption text. Max 200 characters. Supports basic formatting.
+        image_path: Absolute path to story image (JPEG/PNG, ideally 1080x1920). Required.
+
+    Returns: Success message or error description.
+    """
+    if not image_path:
+        return "image_path is required for stories"
+    if not os.path.exists(image_path):
+        return f"Image file not found: {image_path}"
+
+    client = await get_client()
+    try:
+        from telethon.tl.functions.stories import SendStoryRequest
+        from telethon.tl.types import InputPrivacyValueAllowAll
+
+        file = await client.upload_file(image_path)
+
+        result = await client(SendStoryRequest(
+            peer="me",
+            media=file,
+            caption=text[:200],
+            privacy_rules=[InputPrivacyValueAllowAll()],
+            media_areas=[],
+        ))
+        return f"Story published. Result: {type(result).__name__}"
+    except Exception as e:
+        return f"Failed to publish story: {e}. Note: stories require Telegram Premium; fall back to pinned channel post if needed."
+
+
+@mcp.tool()
+@metrics.track("get_channel_admins")
+async def get_channel_admins(channel: str) -> str:
+    """Check which users are admins of a Telegram channel/group (to verify publish permissions).
+
+    Args:
+        channel: Channel username or numeric id.
+
+    Returns: List of admin usernames with their rights, or error.
+    """
+    client = await get_client()
+    try:
+        username = channel.lstrip("@")
+        entity = await client.get_entity(username)
+
+        from telethon.tl.functions.channels import GetParticipantsRequest
+        from telethon.tl.types import ChannelParticipantsAdmins
+
+        result = await client(GetParticipantsRequest(
+            channel=entity,
+            filter=ChannelParticipantsAdmins(),
+            offset=0,
+            limit=50,
+            hash=0,
+        ))
+
+        lines = []
+        for user in result.users:
+            uname = getattr(user, "username", None) or f"id:{user.id}"
+            is_bot = "[BOT]" if getattr(user, "bot", False) else ""
+            name = user.first_name or ""
+            lines.append(f"• @{uname} {name} {is_bot}".strip())
+
+        return f"Admins of @{username} ({len(lines)}):\n" + "\n".join(lines)
+    except Exception as e:
+        return f"Failed to get admins of {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("list_chat_media")
+async def list_chat_media(chat_id: str, limit: int = 20) -> str:
+    """List recent media messages (video/photo/document/audio) in a Telegram chat.
+    Use this when download_media fails with "no media" — Bot API message_id may
+    differ from MTProto message_id in basic groups. This returns the MTProto IDs.
+
+    Args:
+        chat_id: Numeric chat ID (e.g., "-5258481422") or username.
+        limit: How many recent messages to scan (default 20).
+
+    Returns: JSON list of {message_id, type, size_mb, mime, duration_s, filename, text_preview}.
+    """
+    client = await get_client()
+    try:
+        try:
+            entity = await client.get_entity(int(chat_id))
+        except (ValueError, TypeError):
+            entity = await client.get_entity(chat_id.lstrip("@"))
+
+        items = []
+        async for msg in client.iter_messages(entity, limit=limit):
+            if not msg.media:
+                continue
+            media_type = type(msg.media).__name__
+            info = {"message_id": msg.id, "type": media_type,
+                    "text_preview": (msg.text or "")[:60]}
+            if hasattr(msg.media, "document") and msg.media.document:
+                doc = msg.media.document
+                info["size_mb"] = round(doc.size / 1048576, 1)
+                info["mime"] = doc.mime_type
+                for attr in doc.attributes:
+                    if hasattr(attr, "duration"):
+                        info["duration_s"] = int(attr.duration)
+                    if hasattr(attr, "file_name"):
+                        info["filename"] = attr.file_name
+            items.append(info)
+
+        return json.dumps({"chat_id": chat_id, "items": items}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+@metrics.track("download_media")
+async def download_media(chat_id: str, message_id: int, dest_dir: str, filename: str = "") -> str:
+    """Download media (video, audio, document) from a Telegram message via MTProto.
+    Bypasses Bot API's 20MB limit — can download files of any size.
+
+    Args:
+        chat_id: Numeric chat ID (e.g. "33823108") or username.
+        message_id: Message ID containing the media.
+        dest_dir: Absolute path to save the file (directory must exist on host).
+        filename: Desired filename without extension (extension added automatically).
+                  Empty = auto-generate from message.
+
+    Returns: JSON with {"path": "/full/path", "size": bytes} or {"error": "..."}.
+    """
+    client = await get_client()
+    try:
+        # Resolve entity
+        try:
+            entity = await client.get_entity(int(chat_id))
+        except (ValueError, TypeError):
+            entity = await client.get_entity(chat_id.lstrip("@"))
+
+        # Get the specific message
+        message = await client.get_messages(entity, ids=message_id)
+        if not message or not message.media:
+            return json.dumps({"error": f"No media in message {message_id}"})
+
+        # Map container paths to host paths if needed.
+        original_dest = dest_dir
+        dest_dir = _resolve_host_path(dest_dir)
+        if dest_dir != original_dest:
+            logger.info(f"Mapped container path to host: {original_dest} → {dest_dir}")
+
+        # Ensure dest dir exists
+        os.makedirs(dest_dir, exist_ok=True)
+
+        # Download via MTProto (no size limit)
+        dest_file = os.path.join(dest_dir, filename) if filename else dest_dir
+        downloaded_path = await client.download_media(message, file=dest_file)
+
+        if not downloaded_path or not os.path.exists(downloaded_path):
+            return json.dumps({"error": "Download returned no path"})
+
+        file_size = os.path.getsize(downloaded_path)
+        logger.info(f"Downloaded media: {downloaded_path} ({file_size} bytes)")
+        return json.dumps({"path": downloaded_path, "size": file_size})
+
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+@mcp.tool()
+@metrics.track("send_dm")
+async def send_dm(username: str, text: str) -> str:
+    """Send a direct message to any Telegram user or bot via the authenticated userbot.
+    Use for testing bot funnels, sending messages to users, or inter-bot communication.
+
+    Args:
+        username: Target user/bot username (with or without @), e.g. 'mila_gpt_bot'.
+        text: Message text to send. Supports Markdown: *bold*, _italic_, `code`, [link](url).
+
+    Returns: Success message with message ID, or error description.
+    """
+    client = await get_client()
+    try:
+        entity = await client.get_entity(username.lstrip("@"))
+        msg = await client.send_message(entity, text, parse_mode="md")
+        return f"Sent to @{username.lstrip('@')}, message_id: {msg.id}"
+    except Exception as e:
+        return f"Failed to send DM to {username}: {e}"
+
+
+@mcp.tool()
+@metrics.track("read_dm_history")
+async def read_dm_history(username: str, limit: int = 20) -> str:
+    """Read recent DM conversation history with a Telegram user or bot.
+    Use for reviewing bot responses, testing funnels, or checking conversation state.
+
+    Args:
+        username: User/bot username (with or without @), e.g. 'mila_gpt_bot'.
+        limit: Max messages to return (default 20).
+
+    Returns: Formatted conversation history with timestamps and sender labels.
+    """
+    client = await get_client()
+    try:
+        entity = await client.get_entity(username.lstrip("@"))
+        messages = []
+        async for msg in client.iter_messages(entity, limit=limit):
+            sender = "me" if msg.out else f"@{username.lstrip('@')}"
+            text = msg.text or "[non-text]"
+            date = msg.date.astimezone(TZ_TASHKENT).strftime("%H:%M")
+            media_flag = ""
+            if msg.media:
+                media_type = type(msg.media).__name__.replace("MessageMedia", "").lower()
+                media_flag = f" [{media_type}]"
+            messages.append(f"[{date}] (msg_id:{msg.id}) {sender}{media_flag}: {text[:300]}")
+        messages.reverse()
+        return f"DM history with @{username.lstrip('@')} ({len(messages)} messages):\n" + "\n".join(messages)
+    except Exception as e:
+        return f"Failed to read DMs with {username}: {e}"
+
+
+@mcp.tool()
+@metrics.track("subscribe_to_channel")
+async def subscribe_to_channel(channel: str) -> str:
+    """Subscribe (join) the userbot to a Telegram public channel or group.
+    Use after channel-curator recommends a new tier-1 source, or when a skill
+    needs to read a channel that's not in the userbot's chat list yet.
+
+    Args:
+        channel: Channel @username (with or without @) or t.me/joinchat/<hash> invite link.
+
+    Returns: Success message with channel title and subscriber count, or error.
+    """
+    client = await get_client()
+    try:
+        from telethon.tl.functions.channels import JoinChannelRequest
+        from telethon.tl.functions.messages import ImportChatInviteRequest
+
+        if "joinchat/" in channel or channel.startswith("+"):
+            # Private invite link — extract the hash
+            invite_hash = channel.rsplit("/", 1)[-1].lstrip("+")
+            await client(ImportChatInviteRequest(invite_hash))
+            return f"Joined private chat via invite hash {invite_hash[:8]}..."
+
+        username = channel.lstrip("@")
+        entity = await client.get_entity(username)
+        await client(JoinChannelRequest(entity))
+        title = getattr(entity, "title", username)
+        participants = getattr(entity, "participants_count", "?")
+        return f"Subscribed to @{username} ({title}, {participants} subscribers)"
+    except Exception as e:
+        return f"Failed to subscribe to {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("list_my_chats")
+async def list_my_chats(limit: int = 100, only_channels: bool = False, only_groups: bool = False) -> str:
+    """List all chats the userbot is in (NOT folder-filtered, unlike list_channels).
+    Useful for: discovering chat IDs, auditing membership, checking unread counts,
+    finding chats where the userbot has admin rights.
+
+    Args:
+        limit: Max dialogs to return (default 100; 0 = no limit, may be slow).
+        only_channels: If True, return only broadcast channels (where userbot is subscriber).
+        only_groups: If True, return only groups/supergroups (where userbot is member).
+
+    Returns: JSON {"chats": [{id, type, title, username, unread_count, is_admin}, ...]}.
+            type = "channel" | "supergroup" | "group" | "user" | "bot".
+    """
+    client = await get_client()
+    try:
+        chats = []
+        kwargs = {}
+        if limit and limit > 0:
+            kwargs["limit"] = limit
+        async for dialog in client.iter_dialogs(**kwargs):
+            entity = dialog.entity
+            ent_type = type(entity).__name__
+
+            if ent_type == "Channel":
+                chat_type = "channel" if getattr(entity, "broadcast", False) else "supergroup"
+            elif ent_type == "Chat":
+                chat_type = "group"
+            elif ent_type in ("User",):
+                chat_type = "bot" if getattr(entity, "bot", False) else "user"
+            else:
+                chat_type = ent_type.lower()
+
+            if only_channels and chat_type != "channel":
+                continue
+            if only_groups and chat_type not in ("supergroup", "group"):
+                continue
+
+            chats.append({
+                "id": entity.id,
+                "type": chat_type,
+                "title": getattr(entity, "title", None) or (
+                    f"{getattr(entity, 'first_name', '') or ''} {getattr(entity, 'last_name', '') or ''}".strip()
+                    or f"id:{entity.id}"
+                ),
+                "username": getattr(entity, "username", None),
+                "unread_count": dialog.unread_count,
+                "is_admin": bool(getattr(entity, "creator", False) or getattr(entity, "admin_rights", None)),
+            })
+
+        return json.dumps({"chats": chats, "total": len(chats)}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+@metrics.track("pin_message")
+async def pin_message(chat_id: str, message_id: int, notify: bool = False, pm_oneside: bool = False) -> str:
+    """Pin a message in a chat where the userbot has pin rights (admin in channel/supergroup,
+    or any DM/private chat).
+
+    Args:
+        chat_id: Chat ID ('-100…', 'tg:-100…', peer_id) or @username.
+        message_id: ID of the message to pin.
+        notify: If True, broadcast a service-message notification to chat members (default False = silent).
+        pm_oneside: For 1-on-1 DMs only — pin only on the userbot's side, not the other party's.
+
+    Returns: Success or error string.
+    """
+    client = await get_client()
+    try:
+        try:
+            normalized = _normalize_chat_id(chat_id)
+            entity = await client.get_entity(normalized)
+        except (ValueError, TypeError):
+            entity = await client.get_entity(chat_id.lstrip("@"))
+
+        await client.pin_message(entity, message_id, notify=notify, pm_oneside=pm_oneside)
+        title = getattr(entity, "title", None) or getattr(entity, "username", None) or f"id:{entity.id}"
+        return f"Pinned message {message_id} in {title}"
+    except Exception as e:
+        return f"Failed to pin message {message_id} in {chat_id}: {e}"
+
+
+@mcp.tool()
+@metrics.track("forward_message")
+async def forward_message(
+    from_chat: str,
+    message_id: int,
+    to_chat: str,
+    drop_author: bool = False,
+    drop_caption: bool = False,
+) -> str:
+    """Forward a message from one chat to another. Userbot must be in both chats
+    (and have post permission in destination).
+
+    Args:
+        from_chat: Source chat — @username, chat_id ('-100…', 'tg:-100…'), or 'me' for Saved Messages.
+        message_id: ID of the source message in `from_chat`.
+        to_chat: Destination chat — same formats as from_chat.
+        drop_author: If True, hide the original author and forward as if posted by userbot
+                     (useful for cross-channel republishing without the "Forwarded from" header).
+        drop_caption: If True, drop the original caption (only applies to media messages).
+
+    Returns: Success message with new message_id, or error.
+    """
+    client = await get_client()
+
+    def _resolve(s: str):
+        if s == "me":
+            return "me"
+        try:
+            return _normalize_chat_id(s)
+        except (ValueError, TypeError):
+            return s.lstrip("@")
+
+    try:
+        src = await client.get_entity(_resolve(from_chat))
+        dst = await client.get_entity(_resolve(to_chat))
+
+        result = await client.forward_messages(
+            entity=dst,
+            messages=message_id,
+            from_peer=src,
+            drop_author=drop_author,
+            drop_media_captions=drop_caption,
+        )
+        new_id = result.id if not isinstance(result, list) else (result[0].id if result else None)
+        dst_label = getattr(dst, "username", None) or getattr(dst, "title", None) or f"id:{dst.id}"
+        return f"Forwarded {from_chat}:{message_id} → {dst_label}, new message_id: {new_id}"
+    except Exception as e:
+        return f"Failed to forward {from_chat}:{message_id} → {to_chat}: {e}"
+
+
+@mcp.tool()
+@metrics.track("publish_channel_story")
+async def publish_channel_story(
+    channel: str,
+    image_path: str = "",
+    image_base64: str = "",
+    caption: str = "",
+    privacy: str = "everyone",
+) -> str:
+    """Publish a Story to a Telegram CHANNEL (not the userbot's user-stories).
+    The channel must support stories (most public channels with sufficient subscribers do)
+    and the userbot must be an admin with post-stories permission.
+
+    Args:
+        channel: Channel @username or chat_id.
+        image_path: Absolute path or container path (/workspace/global/...) to story image.
+                    JPEG/PNG, ideal aspect 9:16 (e.g. 1080x1920).
+        image_base64: Alternative to image_path — image content as base64 (for containerised callers).
+        caption: Optional story caption (max 200 chars). Plain text — formatting limited.
+        privacy: "everyone" (default), "contacts", or "close_friends". Channel stories
+                 are public by default; non-default values rarely apply but accepted.
+
+    Returns: Success message with story_id, or error.
+    """
+    if not image_path and not image_base64:
+        return "Either image_path or image_base64 is required for stories"
+
+    client = await get_client()
+    try:
+        from telethon.tl.functions.stories import SendStoryRequest
+        from telethon.tl.types import (
+            InputPrivacyValueAllowAll,
+            InputPrivacyValueAllowContacts,
+            InputPrivacyValueAllowCloseFriends,
+        )
+
+        username = channel.lstrip("@") if not channel.startswith("-") else channel
+        try:
+            entity = await client.get_entity(_normalize_chat_id(channel))
+        except (ValueError, TypeError):
+            entity = await client.get_entity(username)
+
+        if image_base64:
+            import base64, io
+            cleaned = "".join(image_base64.split()).replace("-", "+").replace("_", "/")
+            cleaned += "=" * (-len(cleaned) % 4)
+            raw = base64.b64decode(cleaned, validate=False)
+            buf = io.BytesIO(raw)
+            buf.name = "story.jpg"
+            file = await client.upload_file(buf)
+        else:
+            translated = _resolve_host_path(image_path)
+            if not os.path.exists(translated):
+                return f"Image file not found: {image_path} (tried: {translated})"
+            file = await client.upload_file(translated)
+
+        privacy_map = {
+            "everyone": InputPrivacyValueAllowAll(),
+            "contacts": InputPrivacyValueAllowContacts(),
+            "close_friends": InputPrivacyValueAllowCloseFriends(),
+        }
+        privacy_rule = privacy_map.get(privacy, InputPrivacyValueAllowAll())
+
+        result = await client(SendStoryRequest(
+            peer=entity,
+            media=file,
+            caption=caption[:200] if caption else "",
+            privacy_rules=[privacy_rule],
+            media_areas=[],
+        ))
+        # Result is Updates; story_id usually findable in updates list
+        story_id = None
+        for upd in getattr(result, "updates", []):
+            if hasattr(upd, "story") and getattr(upd.story, "id", None):
+                story_id = upd.story.id
+                break
+        ch_label = getattr(entity, "username", None) or getattr(entity, "title", None) or f"id:{entity.id}"
+        return f"Channel story published to @{ch_label}, story_id: {story_id}"
+    except Exception as e:
+        return f"Failed to publish channel story to {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("get_user_profile")
+async def get_user_profile(username: str) -> str:
+    """Read a Telegram user/bot profile — for lead-gen, due diligence, or contact verification.
+    Returns extended fields via GetFullUserRequest: bio, common chats count, premium/verified
+    flags, last-seen status (subject to user privacy settings).
+
+    Args:
+        username: Target @username (with or without @) or numeric user id.
+
+    Returns: JSON with profile fields, or {"error": ...}.
+    """
+    client = await get_client()
+    try:
+        from telethon.tl.functions.users import GetFullUserRequest
+        from telethon.tl.types import (
+            UserStatusOnline, UserStatusOffline, UserStatusRecently,
+            UserStatusLastWeek, UserStatusLastMonth, UserStatusEmpty,
+        )
+
+        try:
+            entity = await client.get_entity(int(username))
+        except (ValueError, TypeError):
+            entity = await client.get_entity(username.lstrip("@"))
+
+        full = await client(GetFullUserRequest(entity))
+        u = full.users[0] if full.users else entity
+        f = full.full_user
+
+        # Last-seen: respect privacy. UserStatusOffline.was_online is concrete; others are buckets.
+        last_seen = None
+        status = getattr(u, "status", None)
+        if isinstance(status, UserStatusOnline):
+            last_seen = "online"
+        elif isinstance(status, UserStatusOffline):
+            last_seen = status.was_online.astimezone(TZ_TASHKENT).strftime("%Y-%m-%d %H:%M") if status.was_online else "offline"
+        elif isinstance(status, UserStatusRecently):
+            last_seen = "recently"
+        elif isinstance(status, UserStatusLastWeek):
+            last_seen = "within_week"
+        elif isinstance(status, UserStatusLastMonth):
+            last_seen = "within_month"
+        elif isinstance(status, UserStatusEmpty):
+            last_seen = "hidden"
+
+        profile = {
+            "id": u.id,
+            "username": getattr(u, "username", None),
+            "first_name": getattr(u, "first_name", None),
+            "last_name": getattr(u, "last_name", None),
+            "phone": getattr(u, "phone", None),
+            "is_bot": getattr(u, "bot", False),
+            "premium": getattr(u, "premium", False),
+            "verified": getattr(u, "verified", False),
+            "scam": getattr(u, "scam", False),
+            "fake": getattr(u, "fake", False),
+            "bio": getattr(f, "about", None),
+            "common_chats_count": getattr(f, "common_chats_count", 0),
+            "has_profile_photo": bool(getattr(u, "photo", None)),
+            "last_seen": last_seen,
+        }
+        return json.dumps(profile, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+async def get_telegram_metrics() -> str:
+    """Return current per-tool call counters, latency p50/p95/p99, error counts, and uptime.
+    In-memory only — resets on daemon restart. No external metrics backend.
+    Use for: 'is the userbot healthy?', 'what tools get hit hardest?', 'where are the errors?'.
+    """
+    return json.dumps(metrics.snapshot(), ensure_ascii=False, indent=2)
+
+
+# ── Scheduled-message management ────────────────────────────────────────────
+# Telegram supports native scheduled messages — we can create (already done in
+# publish_to_channel via schedule_date), list, send-now, edit, reschedule, or
+# delete. This is the post-moderation workflow: Mila publishes to "scheduled"
+# slot, Shakhruz reviews before subscribers see it.
+
+async def _resolve_channel_entity(client: TelegramClient, channel: str):
+    """Accept @username or chat_id; return entity."""
+    try:
+        return await client.get_entity(_normalize_chat_id(channel))
+    except (ValueError, TypeError):
+        return await client.get_entity(channel.lstrip("@"))
+
+
+@mcp.tool()
+@metrics.track("list_scheduled")
+async def list_scheduled(channel: str, limit: int = 20) -> str:
+    """List scheduled (not-yet-published) messages in a channel/chat.
+    Use to review the moderation queue before posts go live.
+
+    Args:
+        channel: Channel @username or chat_id.
+        limit: Max messages to return (default 20).
+
+    Returns: JSON list of {scheduled_id, schedule_date, text_preview, has_media}.
+    """
+    client = await get_client()
+    try:
+        entity = await _resolve_channel_entity(client, channel)
+        items = []
+        async for msg in client.iter_messages(entity, scheduled=True, limit=limit):
+            sched_at = ""
+            if getattr(msg, "date", None):
+                sched_at = msg.date.astimezone(TZ_TASHKENT).strftime("%Y-%m-%d %H:%M")
+            items.append({
+                "scheduled_id": msg.id,
+                "schedule_date_tashkent": sched_at,
+                "text_preview": (msg.text or msg.raw_text or "")[:200],
+                "has_media": bool(msg.media),
+            })
+        return json.dumps({"channel": channel, "scheduled": items, "count": len(items)}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+@metrics.track("send_scheduled_now")
+async def send_scheduled_now(channel: str, scheduled_id: int) -> str:
+    """Publish a scheduled message immediately (early release).
+    Removes it from the scheduled queue and pushes to subscribers right now.
+
+    Args:
+        channel: Channel @username or chat_id.
+        scheduled_id: ID of the scheduled message (from list_scheduled).
+
+    Returns: Success message with new (published) message_id, or error.
+    """
+    client = await get_client()
+    try:
+        from telethon.tl.functions.messages import SendScheduledMessagesRequest
+        entity = await _resolve_channel_entity(client, channel)
+        result = await client(SendScheduledMessagesRequest(peer=entity, id=[scheduled_id]))
+        # Result is Updates; find the published message id
+        new_id = None
+        for upd in getattr(result, "updates", []):
+            mid = getattr(getattr(upd, "message", None), "id", None) or getattr(upd, "id", None)
+            if mid:
+                new_id = mid
+                break
+        ch_label = getattr(entity, "username", None) or getattr(entity, "title", None) or f"id:{entity.id}"
+        return f"Published scheduled #{scheduled_id} → @{ch_label}, new message_id: {new_id}"
+    except Exception as e:
+        return f"Failed to publish scheduled #{scheduled_id} in {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("delete_scheduled")
+async def delete_scheduled(channel: str, scheduled_id: int) -> str:
+    """Cancel/delete a scheduled message before it's published.
+    Use for "удали отложенный пост" / "отмени публикацию".
+
+    Args:
+        channel: Channel @username or chat_id.
+        scheduled_id: ID of the scheduled message to remove.
+
+    Returns: Success or error string.
+    """
+    client = await get_client()
+    try:
+        from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
+        entity = await _resolve_channel_entity(client, channel)
+        await client(DeleteScheduledMessagesRequest(peer=entity, id=[scheduled_id]))
+        return f"Deleted scheduled #{scheduled_id} from {channel}"
+    except Exception as e:
+        return f"Failed to delete scheduled #{scheduled_id} in {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("reschedule_scheduled")
+async def reschedule_scheduled(channel: str, scheduled_id: int, new_schedule_date: str) -> str:
+    """Move a scheduled message to a different date/time without changing its text/media.
+
+    Args:
+        channel: Channel @username or chat_id.
+        scheduled_id: ID of the scheduled message.
+        new_schedule_date: ISO UTC datetime, e.g. '2026-05-02T17:00:00Z'.
+
+    Returns: Success or error string.
+    """
+    client = await get_client()
+    try:
+        try:
+            new_dt = datetime.fromisoformat(new_schedule_date.replace("Z", "+00:00"))
+            if new_dt.tzinfo is None:
+                new_dt = new_dt.replace(tzinfo=timezone.utc)
+        except Exception as e:
+            return f"Invalid new_schedule_date '{new_schedule_date}': {e}"
+
+        entity = await _resolve_channel_entity(client, channel)
+        # client.edit_message supports schedule= kwarg for scheduled messages
+        await client.edit_message(entity, scheduled_id, schedule=new_dt)
+        ts = new_dt.astimezone(TZ_TASHKENT).strftime("%Y-%m-%d %H:%M %Z")
+        return f"Rescheduled #{scheduled_id} in {channel} → {ts} (Tashkent)"
+    except Exception as e:
+        return f"Failed to reschedule #{scheduled_id} in {channel}: {e}"
+
+
+@mcp.tool()
+@metrics.track("edit_scheduled")
+async def edit_scheduled(
+    channel: str,
+    scheduled_id: int,
+    new_text: str = "",
+    new_image_path: str = "",
+    new_image_base64: str = "",
+    new_schedule_date: str = "",
+) -> str:
+    """Edit a scheduled message — change text, replace media, or shift schedule.
+    Pass only the fields you want to change. Empty fields are left untouched.
+
+    Args:
+        channel: Channel @username or chat_id.
+        scheduled_id: ID of the scheduled message.
+        new_text: New text/caption (markdown). Empty = keep old text.
+        new_image_path: New image (host path or /workspace/global/...). Replaces media.
+        new_image_base64: Alternative to new_image_path for containerised callers.
+        new_schedule_date: ISO UTC datetime to also re-schedule. Empty = keep current.
+
+    Returns: Success or error string.
+    """
+    client = await get_client()
+    try:
+        entity = await _resolve_channel_entity(client, channel)
+
+        # Convert markdown if text given
+        text_arg = _tg_to_telethon_markdown(new_text) if new_text else None
+
+        # Resolve schedule
+        sched_dt = None
+        if new_schedule_date:
+            try:
+                sched_dt = datetime.fromisoformat(new_schedule_date.replace("Z", "+00:00"))
+                if sched_dt.tzinfo is None:
+                    sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+            except Exception as e:
+                return f"Invalid new_schedule_date '{new_schedule_date}': {e}"
+
+        # Resolve new media if any
+        file_arg = None
+        if new_image_base64:
+            import base64, io
+            cleaned = "".join(new_image_base64.split()).replace("-", "+").replace("_", "/")
+            cleaned += "=" * (-len(cleaned) % 4)
+            raw = base64.b64decode(cleaned, validate=False)
+            buf = io.BytesIO(raw)
+            buf.name = "image.jpg"
+            file_arg = buf
+        elif new_image_path:
+            translated = _resolve_host_path(new_image_path)
+            if not os.path.exists(translated):
+                return f"Image file not found: {new_image_path} (tried: {translated})"
+            file_arg = translated
+
+        edit_kwargs = {}
+        if text_arg is not None:
+            edit_kwargs["message"] = text_arg
+            edit_kwargs["parse_mode"] = "md"
+        if file_arg is not None:
+            edit_kwargs["file"] = file_arg
+        if sched_dt is not None:
+            edit_kwargs["schedule"] = sched_dt
+
+        if not edit_kwargs:
+            return "Nothing to change — provide at least one of new_text/new_image/new_schedule_date"
+
+        await client.edit_message(entity, scheduled_id, **edit_kwargs)
+        return f"Edited scheduled #{scheduled_id} in {channel} ({', '.join(edit_kwargs.keys())})"
+    except Exception as e:
+        return f"Failed to edit scheduled #{scheduled_id} in {channel}: {e}"
+
+
+async def _http_main_with_voice_bridge() -> None:
+    """Start userbot voice bridge (Mila supergroups → nanoclaw webhook) and the
+    MCP HTTP server in the same asyncio loop. Bridge handler is wired before
+    MCP starts; Telethon dispatches events automatically while the loop runs.
+    Bridge failure is logged but does NOT block MCP from serving tools.
+    """
+    import voice_bridge  # noqa: WPS433 (local import keeps stdio mode lean)
+    try:
+        client = await get_client()
+        voice_bridge.register_bridge(client)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Voice bridge setup failed: %s", e)
+    await mcp.run_streamable_http_async()
+
+
+if __name__ == "__main__":
+    import sys
+    transport = sys.argv[1] if len(sys.argv) > 1 else "stdio"
+    if transport == "http":
+        # Streamable HTTP — modern MCP transport, matches agent-runner's type:'http'
+        # Endpoint: POST /mcp for JSON-RPC requests.
+        # Also activates the userbot voice bridge on the same event loop.
+        asyncio.run(_http_main_with_voice_bridge())
+    elif transport == "sse":
+        # Legacy SSE transport — GET /sse + POST /messages. Kept for backwards compat.
+        mcp.run(transport="sse")
+    else:
+        mcp.run(transport="stdio")

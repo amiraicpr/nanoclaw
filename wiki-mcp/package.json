@@ -1,0 +1,19 @@
+{
+  "name": "wiki-mcp",
+  "version": "0.2.0",
+  "description": "Standalone Wiki MCP server — second-brain memory API for nanoclaw agents and external MCP clients. Per-clone install.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "dev": "bun run --watch src/index.ts",
+    "typecheck": "bun tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.0",
+    "typescript": "^5.4.0"
+  }
+}

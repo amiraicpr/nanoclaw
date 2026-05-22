@@ -1,0 +1,87 @@
+// SNIPPET — patch for container/agent-runner/src/multi-session-poll-loop.ts.
+//
+// References:
+//   - commit 7459d01 — add per-turn <session_context> header
+//   - commit 0e6bfcf — include topic_name in the header
+//
+// In `processSessionBatch`, after you build `prompt = formatMessages(...)`,
+// also build a per-turn `<session_context>` block and prepend it to the
+// system prompt for this turn only. The session_routing row is loaded from
+// the session's own inbound.db; topic_name is the human-readable label
+// (added in commit 0e6bfcf, populated by scripts/fetch-telegram-topics.ts).
+
+import { getSessionRoutingForSession } from './db/session-routing.js';
+import { openInboundDb as openInboundDbForSession } from './db/multi-session-connection.js';
+
+// Inside processSessionBatch, after formatMessages:
+
+// Pull the persisted session_routing row to recover topic_name (host writes
+// it on every wake; per-message routing fields don't carry it). Best-effort
+// — fall through to null on any DB hiccup so a missing topic name never
+// blocks the turn.
+let topicName: string | null = null;
+try {
+  const inboundDb = openInboundDbForSession(sessionId);
+  const r = getSessionRoutingForSession(inboundDb);
+  topicName = r.topic_name ?? null;
+  try { inboundDb.close(); } catch {}
+} catch {
+  // ignore
+}
+
+const sessionContextHeader = buildSessionContextHeader(sessionId, routing, topicName);
+const baseInstructions = config.systemContext?.instructions ?? '';
+const perTurnSystemContext = {
+  ...(config.systemContext ?? {}),
+  instructions: sessionContextHeader + baseInstructions,
+};
+
+// then:
+const query = config.provider.query({
+  prompt,
+  continuation,
+  cwd: config.cwd,
+  systemContext: perTurnSystemContext,
+});
+
+// ----------------- buildSessionContextHeader ------------------------------
+
+function buildSessionContextHeader(
+  sessionId: string,
+  routing: { channelType?: string | null; platformId?: string | null; threadId?: string | null },
+  topicName: string | null,
+): string {
+  const channel = escapeXml(routing.channelType ?? '');
+  const platform = escapeXml(routing.platformId ?? '');
+  const thread = escapeXml(routing.threadId ?? '');
+  const isGroup = routing.threadId && routing.threadId.includes(':') ? 'true' : 'false';
+
+  const attrs: string[] = [];
+  if (topicName) attrs.push(`topic_name="${escapeXml(topicName)}"`);
+
+  const lines = [
+    `<session_context ${attrs.join(' ')}>`,
+    `  session_id: ${escapeXml(sessionId)}`,
+    `  channel: ${channel || '(none)'}`,
+    `  platform_id: ${platform || '(none)'}`,
+    `  thread_id: ${thread || '(none)'}`,
+    `  topic_name: ${topicName ?? '(unknown)'}`,
+    `  is_group_thread: ${isGroup}`,
+    `</session_context>`,
+    '',
+    'The block above identifies the channel and topic for THIS turn. Each',
+    'session you serve in this container may represent a different topic of',
+    'the same supergroup — never assume you are in "General" or in your',
+    'last session\'s topic. If unsure, consult thread_id / topic_name.',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+function escapeXml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}

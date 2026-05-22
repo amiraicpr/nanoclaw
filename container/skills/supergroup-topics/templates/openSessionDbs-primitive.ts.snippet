@@ -1,0 +1,143 @@
+// SNIPPET — patches for container/agent-runner/src/db/connection.ts.
+//
+// References:
+//   - commit d6b6967 — re-resolve singletons via marker file
+//   - commit 3dd6757 — readCurrentSessionIdRequired + openSessionDbs primitives
+//
+// Two additions:
+//   1. Singleton getters (`getInboundDb`/`getOutboundDb`) re-read the marker
+//      on every call and rotate handles when the active session changes.
+//      This is what saves v2-style code paths that were not refactored yet.
+//   2. New primitives `readCurrentSessionIdRequired()` and
+//      `openSessionDbs(sessionId)` for explicit, session-scoped use by every
+//      MCP tool handler. This is the structural fix — new tools physically
+//      cannot reproduce the singleton bug if they use these.
+
+import { Database } from 'bun:sqlite';
+import fs from 'fs';
+import path from 'path';
+
+const DEFAULT_INBOUND_PATH = '/workspace/inbound.db';
+const DEFAULT_OUTBOUND_PATH = '/workspace/outbound.db';
+const V3_MARKER = '/workspace/.current-session';
+
+let _inbound: Database | null = null;
+let _outbound: Database | null = null;
+let _cachedSessionId: string | null = null;
+
+function readCurrentSessionId(): string | null {
+  try {
+    return fs.readFileSync(V3_MARKER, 'utf-8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strict version of `readCurrentSessionId` — throws if the marker is missing
+ * or empty. MCP tools call this at the top of each handler so a missing
+ * marker becomes an immediate, named error rather than silently falling back
+ * to an alphabetically-first session and writing to the wrong outbound.db.
+ */
+export function readCurrentSessionIdRequired(): string {
+  const id = readCurrentSessionId();
+  if (!id) {
+    throw new Error(
+      'NANOCLAW: no current session marker at /workspace/.current-session — ' +
+        'the agent-runner parent must write this before each session batch. ' +
+        'Cannot safely open session-scoped DB handles.',
+    );
+  }
+  return id;
+}
+
+/**
+ * Open fresh inbound + outbound handles for an explicit session id.
+ *
+ * Unlike `getInboundDb` / `getOutboundDb`, these handles are NOT cached at
+ * module scope — caller must invoke `.close()` when done. This is the right
+ * primitive for MCP tool handlers: capture sessionId once at handler entry,
+ * use the handles for the duration of the call, then release them.
+ */
+export function openSessionDbs(sessionId: string): {
+  inbound: Database;
+  outbound: Database;
+  close(): void;
+} {
+  const v3 = process.env.NANOCLAW_CONTAINER_MODEL === 'group';
+  const inboundPath = v3
+    ? path.join('/workspace/sessions', sessionId, 'inbound.db')
+    : DEFAULT_INBOUND_PATH;
+  const outboundPath = v3
+    ? path.join('/workspace/sessions', sessionId, 'outbound.db')
+    : DEFAULT_OUTBOUND_PATH;
+
+  const inbound = new Database(inboundPath, { readonly: true });
+  inbound.exec('PRAGMA busy_timeout = 5000');
+
+  const outbound = new Database(outboundPath);
+  outbound.exec('PRAGMA journal_mode = DELETE');
+  outbound.exec('PRAGMA busy_timeout = 5000');
+  outbound.exec('PRAGMA foreign_keys = ON');
+
+  return {
+    inbound,
+    outbound,
+    close: () => {
+      try { inbound.close(); } catch {}
+      try { outbound.close(); } catch {}
+    },
+  };
+}
+
+// ------------- Singleton getters with re-resolve (v3 fix) -----------------
+
+function resolveInboundPath(): string {
+  if (process.env.NANOCLAW_CONTAINER_MODEL !== 'group') return DEFAULT_INBOUND_PATH;
+  const marker = readCurrentSessionId();
+  if (marker) return `/workspace/sessions/${marker}/inbound.db`;
+  // Fallback: first alphabetic session, used only before the very first
+  // marker write at container boot.
+  const dirs = fs.readdirSync('/workspace/sessions').filter((e) => /^sess-\d+/.test(e));
+  dirs.sort();
+  return `/workspace/sessions/${dirs[0]}/inbound.db`;
+}
+
+function maybeRotate(): void {
+  if (process.env.NANOCLAW_CONTAINER_MODEL !== 'group') return;
+  const current = readCurrentSessionId();
+  if (current && current !== _cachedSessionId) {
+    _inbound?.close();
+    _outbound?.close();
+    _inbound = null;
+    _outbound = null;
+    _cachedSessionId = current;
+  }
+}
+
+export function getInboundDb(): Database {
+  maybeRotate();
+  if (!_inbound) {
+    _inbound = new Database(resolveInboundPath(), { readonly: true });
+    _inbound.exec('PRAGMA busy_timeout = 5000');
+  }
+  return _inbound;
+}
+
+// (getOutboundDb follows the same pattern — see commit d6b6967 for the full file.)
+
+// --------------- USAGE PATTERN IN EVERY MCP TOOL HANDLER -------------------
+//
+//   export async function send_message(args: { text: string }) {
+//     const sessionId = readCurrentSessionIdRequired();
+//     const { inbound, outbound, close } = openSessionDbs(sessionId);
+//     try {
+//       // ... use inbound / outbound; pass them into any helper instead of
+//       //     calling the module-level getters.
+//     } finally {
+//       close();
+//     }
+//   }
+//
+// Audit when done: `rg "getInboundDb\(\)|getOutboundDb\(\)" mcp-tools/`
+// should return nothing.

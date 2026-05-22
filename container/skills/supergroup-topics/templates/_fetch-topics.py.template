@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Standalone Telethon helper — fetch forum topics for a list of chat_ids.
+
+TEMPLATE — copy to scripts/_fetch-topics.py and edit `SCANNER_DIR` below.
+
+Usage:
+    python3 _fetch-topics.py <chat_id> [<chat_id> ...]
+
+Outputs JSON to stdout:
+    {
+      "results": [
+        {"chat_id": "-1003766101438", "ok": true, "is_forum": true,
+         "topics": [{"id": 1, "title": "General", "icon_emoji": null}, ...]},
+        {"chat_id": "...", "ok": false, "error": "..."}
+      ]
+    }
+
+Reuses the telegram-scanner userbot session + secrets so the host doesn't
+need its own Telegram app registration. Mila reads creds from macOS Keychain
+via the `security` CLI; adapt `_kc_get` to your install's secret manager (env
+vars, vault, 1Password CLI, etc.).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+# Reuse telegram-scanner's session + creds — same userbot, same auth.
+SCANNER_DIR = Path("/Users/milagpt/nanoclaw/telegram-scanner")
+SESSION_PATH_SRC = SCANNER_DIR / "data" / "telegram.session"
+
+# Telegram-scanner's launchd service keeps the canonical session file open;
+# Telethon's SQLite session library doesn't tolerate two concurrent clients
+# on the same file. Copy to a temp path so we read the same auth without
+# colliding with the running scanner.
+_tmpdir = tempfile.mkdtemp(prefix="nc-fetch-topics-")
+SESSION_TMP_NOEXT = str(Path(_tmpdir) / "telegram")
+shutil.copyfile(SESSION_PATH_SRC, SESSION_TMP_NOEXT + ".session")
+SESSION_PATH = SESSION_TMP_NOEXT
+
+
+def _kc_get(name: str) -> str:
+    out = subprocess.run(
+        [
+            "security",
+            "find-generic-password",
+            "-a",
+            os.environ.get("USER", "milagpt"),
+            "-s",
+            f"nanoclaw-{name}",
+            "-w",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"Keychain secret 'nanoclaw-{name}' not found: {out.stderr.strip()}")
+    return out.stdout.strip()
+
+
+API_ID = int(os.environ.get("TELEGRAM_API_ID") or _kc_get("telegram-api-id"))
+API_HASH = os.environ.get("TELEGRAM_API_HASH") or _kc_get("telegram-api-hash")
+
+
+async def fetch_one(client, chat_id: str) -> dict:
+    # Telethon places GetForumTopicsRequest under `messages` (mirroring the
+    # MTProto namespace), not `channels`. The function takes `peer=`, not
+    # `channel=`.
+    from telethon.tl.functions.messages import GetForumTopicsRequest
+
+    try:
+        entity = await client.get_entity(int(chat_id))
+    except Exception as e:  # noqa: BLE001
+        return {"chat_id": chat_id, "ok": False, "error": f"get_entity failed: {e}"}
+
+    is_forum = bool(getattr(entity, "forum", False))
+    if not is_forum:
+        return {"chat_id": chat_id, "ok": True, "is_forum": False, "topics": []}
+
+    try:
+        res = await client(
+            GetForumTopicsRequest(
+                peer=entity,
+                offset_date=0,
+                offset_id=0,
+                offset_topic=0,
+                limit=100,
+                q="",
+            )
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"chat_id": chat_id, "ok": False, "error": f"GetForumTopicsRequest failed: {e}"}
+
+    topics = []
+    for t in res.topics:
+        topics.append(
+            {
+                "id": getattr(t, "id", None),
+                "title": getattr(t, "title", None),
+                "icon_emoji": getattr(t, "icon_emoji_id", None) and str(t.icon_emoji_id),
+            }
+        )
+    return {"chat_id": chat_id, "ok": True, "is_forum": True, "topics": topics}
+
+
+async def main(chat_ids: list[str]) -> int:
+    # Import inside main so a missing dependency yields a clean stdout error
+    # instead of a half-finished JSON document.
+    try:
+        from telethon import TelegramClient
+    except ImportError as e:
+        json.dump({"results": [], "fatal": f"telethon missing: {e}"}, sys.stdout)
+        return 2
+
+    client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+    await client.start()
+    try:
+        results = []
+        for cid in chat_ids:
+            results.append(await fetch_one(client, cid))
+        json.dump({"results": results}, sys.stdout, ensure_ascii=False)
+    finally:
+        await client.disconnect()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        json.dump({"results": [], "fatal": "no chat_ids provided"}, sys.stdout)
+        sys.exit(2)
+    sys.exit(asyncio.run(main(sys.argv[1:])))

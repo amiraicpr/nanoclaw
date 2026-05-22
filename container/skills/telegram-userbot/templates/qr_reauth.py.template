@@ -1,0 +1,124 @@
+# ════════════════════════════════════════════════════════════════════════════
+# qr_reauth.py — telegram-userbot skill template
+# EDIT BEFORE USE:
+#   1. Search for `<HOST_USER>` (macOS Keychain account name). Linux users
+#      should replace the entire kc_get(...) function with `os.environ[...]`
+#      or a secrets-manager call.
+#   2. Output paths: /tmp/nanoclaw-qr-login.png and /tmp/nanoclaw-qr-status.json.
+#      Adjust QR_PNG_PATH and STATUS_PATH constants if /tmp is unsuitable.
+# Provenance: ~/nanoclaw/telegram-scanner/qr_reauth.py
+# ════════════════════════════════════════════════════════════════════════════
+"""QR-based reauth for the Telethon userbot.
+
+Writes status JSON to /tmp/nanoclaw-qr-status.json so the host orchestrator
+can follow progress without parsing stdout.
+
+States:
+  starting       — connecting to Telegram
+  qr_ready       — PNG written, waiting for scan
+  scanned        — QR scanned, session saved (terminal success)
+  need_2fa       — user has cloud-password 2FA, scanner needs it
+  error          — anything else (msg in `error` field)
+
+Scans are time-limited; on timeout the QR is recreated and the PNG path
+overwritten. The orchestrator should resend the PNG when `qr_recreated`
+ticks.
+"""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).parent
+# Use a side-by-side session so we don't disturb the running scanner.
+# Orchestrator swaps it in after the scan succeeds.
+SESSION_PATH = os.environ.get(
+    "QR_REAUTH_SESSION_PATH",
+    str(SCRIPT_DIR / "data" / "telegram-new"),
+)
+QR_PNG_PATH = "/tmp/nanoclaw-qr-login.png"
+STATUS_PATH = "/tmp/nanoclaw-qr-status.json"
+
+
+def kc_get(name: str) -> str:
+    out = subprocess.run(
+        ["security", "find-generic-password",
+         "-a", os.environ.get("USER", "<HOST_USER>"),
+         "-s", f"nanoclaw-{name}", "-w"],
+        capture_output=True, text=True, check=False,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"Keychain secret 'nanoclaw-{name}' not found")
+    return out.stdout.strip()
+
+
+def write_status(**kwargs):
+    payload = {"ts": time.time(), **kwargs}
+    Path(STATUS_PATH).write_text(json.dumps(payload, indent=2))
+
+
+def write_qr_png(url: str) -> None:
+    import qrcode
+    img = qrcode.make(url, box_size=8, border=2)
+    img.save(QR_PNG_PATH)
+
+
+async def main():
+    from telethon import TelegramClient
+    from telethon.errors import SessionPasswordNeededError
+
+    api_id = int(kc_get("telegram-api-id"))
+    api_hash = kc_get("telegram-api-hash")
+
+    write_status(state="starting")
+
+    client = TelegramClient(SESSION_PATH, api_id, api_hash)
+    await client.connect()
+
+    if await client.is_user_authorized():
+        me = await client.get_me()
+        write_status(state="scanned", user=str(me.username or me.id),
+                     note="already authorized; nothing to do")
+        await client.disconnect()
+        return
+
+    qr_login = await client.qr_login()
+    write_qr_png(qr_login.url)
+    write_status(state="qr_ready", png=QR_PNG_PATH, recreate_count=0)
+
+    recreates = 0
+    while True:
+        try:
+            await qr_login.wait(timeout=55)
+            break
+        except asyncio.TimeoutError:
+            await qr_login.recreate()
+            recreates += 1
+            write_qr_png(qr_login.url)
+            write_status(state="qr_ready", png=QR_PNG_PATH,
+                         recreate_count=recreates, qr_recreated=True)
+        except SessionPasswordNeededError:
+            try:
+                pw = kc_get("telegram-2fa-password")
+            except RuntimeError:
+                write_status(state="need_2fa",
+                             error="2FA enabled but 'nanoclaw-telegram-2fa-password' not in Keychain")
+                await client.disconnect()
+                return
+            await client.sign_in(password=pw)
+            break
+
+    me = await client.get_me()
+    write_status(state="scanned", user=str(me.username or me.id))
+    await client.disconnect()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as e:
+        write_status(state="error", error=f"{type(e).__name__}: {e}")
+        sys.exit(1)

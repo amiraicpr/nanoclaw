@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ════════════════════════════════════════════════════════════════════════════
+  com.example.scanner.plist — telegram-userbot launchd template (macOS).
+  EDIT BEFORE USE:
+    1. Replace every <NANOCLAW_ROOT> with the absolute path you laid out in
+       installation/03-step-by-step.md step 1.
+    2. If you renamed the service Label (e.g. com.mycorp.telegram-scanner),
+       rename the file to match and update <Label> below.
+    3. (Optional) Override TELEGRAM_FOLDER_NAME if you use something other
+       than 'NEWS' as your channel-scanning folder name.
+    4. NANOCLAW_REPO and NANOCLAW_GROUP_FOLDER set the path translation
+       defaults used by tools that accept image_path. Adjust to your
+       install layout. Tools also accept image_base64, which bypasses
+       translation entirely.
+  Install:
+    cp this file to ~/Library/LaunchAgents/com.nanoclaw.telegram-scanner.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.nanoclaw.telegram-scanner.plist
+    launchctl kickstart -k gui/$(id -u)/com.nanoclaw.telegram-scanner
+  ════════════════════════════════════════════════════════════════════════════
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nanoclaw.telegram-scanner</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string><NANOCLAW_ROOT>/telegram-scanner/.venv/bin/python3.12</string>
+        <string><NANOCLAW_ROOT>/telegram-scanner/server.py</string>
+        <string>http</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TELEGRAM_SESSION_PATH</key>
+        <string><NANOCLAW_ROOT>/telegram-scanner/data/telegram</string>
+
+        <key>TELEGRAM_FOLDER_NAME</key>
+        <string>NEWS</string>
+
+        <!-- Path translation for image_path arguments coming from containers.
+             Set these if you want /workspace/global/... paths to resolve. -->
+        <key>NANOCLAW_REPO</key>
+        <string><NANOCLAW_ROOT>/<INSTALL_NAME>-nanoclaw</string>
+
+        <key>NANOCLAW_GROUP_FOLDER</key>
+        <string>telegram_main</string>
+
+        <!-- Backward-compat overrides. If your install ONLY has one tenant
+             and you don't want to set up tenants/*.toml, you can set:
+                 NANOCLAW_WEBHOOK_URL=http://localhost:3000/webhook/telegram
+                 MILA_BOT_USER_ID=<your_bot_user_id>
+                 DEEPGRAM_API_KEY=<your_key>
+             They override per-tenant values when set. -->
+
+        <!-- Optional credentials via env instead of macOS Keychain: -->
+        <!--
+        <key>TELEGRAM_API_ID</key>
+        <string>12345678</string>
+        <key>TELEGRAM_API_HASH</key>
+        <string>abcdef...</string>
+        -->
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string><NANOCLAW_ROOT>/telegram-scanner/data/server.log</string>
+
+    <key>StandardErrorPath</key>
+    <string><NANOCLAW_ROOT>/telegram-scanner/data/server.err.log</string>
+</dict>
+</plist>

@@ -1,0 +1,69 @@
+// Reference snippet from src/channels/chat-sdk-bridge.ts.
+// This is how an ask_question payload (kind=chat-sdk) becomes a Telegram
+// InlineKeyboard. Read once when wiring a new channel adapter.
+
+// inside deliver(platformId, threadId, message):
+
+if (content.type === 'ask_question' && content.questionId && content.options) {
+  const questionId = content.questionId as string;
+  const title = content.title as string;
+  const question = content.question as string;
+  if (!title) {
+    log.error('ask_question missing required title — skipping delivery', { questionId });
+    return;
+  }
+  const options: NormalizedOption[] = normalizeOptions(content.options as never);
+
+  const card = Card({
+    title,
+    children: [
+      CardText(question),
+      Actions(
+        options.map((opt, idx) => {
+          // ButtonStyle in the Chat SDK is "primary" | "danger" | "default".
+          // Agents may also pass "success" (the agent-friendly synonym for
+          // a green confirm) — map it to "primary".
+          let style: 'primary' | 'danger' | 'default' | undefined;
+          if (opt.style === 'success' || opt.style === 'primary') style = 'primary';
+          else if (opt.style === 'danger') style = 'danger';
+          else if (opt.style === 'default') style = 'default';
+          return Button({
+            id: `ncq:${questionId}:${idx}`, // 64-byte safe
+            label: opt.label,
+            value: opt.value,
+            ...(style ? { style } : {}),
+          });
+        }),
+      ),
+    ],
+  });
+
+  const result = await adapter.postMessage(tid, {
+    card,
+    fallbackText: `${title}\n\n${question}\nOptions: ${options
+      .map((o) => o.label)
+      .join(', ')}`,
+  });
+  return result?.id;
+}
+
+// Callback handler (same file, ~line 322):
+//
+// chat.onAction(async (event) => {
+//   if (event.actionId.startsWith('ncq:')) {
+//     const [_, questionId, idxStr] = event.actionId.split(':');
+//     const idx = Number.parseInt(idxStr, 10);
+//     const render = getAskQuestionRender(questionId);
+//     const matched = render?.options[idx];
+//     const selectedOption = matched?.value ?? event.value ?? '';
+//     const selectedLabel = matched?.selectedLabel ?? selectedOption ?? '(clicked)';
+//
+//     // Rewrite the card so buttons disappear and the choice is shown
+//     await adapter.editMessage(event.threadId, event.messageId, {
+//       markdown: `${render?.title ?? '❓ Question'}\n\n${selectedLabel}`,
+//     });
+//
+//     // Wake the agent-runner's blocking ask_user_question call
+//     setupConfig.onAction(questionId, selectedOption, event.user?.userId ?? '');
+//   }
+// });

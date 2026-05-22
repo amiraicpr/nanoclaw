@@ -1,0 +1,58 @@
+// =============================================================================
+// Reaction formatter (formatter.ts)
+//
+// Two changes needed in container/agent-runner/src/formatter.ts:
+//
+//   1. Add a `reactionMessages` filter inside `formatMessages(...)` and
+//      dispatch to `formatReactionMessage`.
+//   2. Add the `formatReactionMessage` function itself.
+//
+// Source: commit 970f4ce — feat(formatter): render kind='reaction' inbound
+//                          rows as <reaction> tags
+// File:   container/agent-runner/src/formatter.ts
+// =============================================================================
+
+// --- 1. Inside formatMessages(messages: MessageInRow[]): string ---
+//
+// After the existing filters, add:
+const reactionMessages = messages.filter((m) => m.kind === 'reaction');
+
+// ... and after the systemMessages dispatch, add:
+if (reactionMessages.length > 0) {
+  parts.push(...reactionMessages.map(formatReactionMessage));
+}
+
+// --- 2. New function — put alongside the other format*Message helpers ---
+
+/**
+ * Render an inbound `kind='reaction'` row — the user added or removed an
+ * emoji reaction on a message Mila previously sent. Compact feedback;
+ * the skill `acknowledge-reactions` covers what each emoji means and
+ * when (not) to reply with text.
+ *
+ * We surface the platform message id of the reacted-to message so Mila
+ * can correlate it with her recent outbound if she needs to (e.g.
+ * paginate `messages_out` by id). For most flows the emoji alone is
+ * enough — the message it lands on is implicitly the previous turn.
+ */
+function formatReactionMessage(msg: MessageInRow): string {
+  const content = parseContent(msg.content);
+  const sender = content.sender || content.author?.fullName || content.author?.userName || 'Unknown';
+  const emoji = content.rawEmoji || content.emoji || '?';
+  const added = content.added === false ? 'removed' : 'added';
+  const reactedTo = content.reactedMessageId ? ` on message ${content.reactedMessageId}` : '';
+  const time = formatLocalTime(msg.timestamp, TIMEZONE);
+  const idAttr = msg.seq != null ? ` id="${msg.seq}"` : '';
+  return `<reaction${idAttr} sender="${escapeXml(String(sender))}" emoji="${escapeXml(String(emoji))}" action="${added}" time="${escapeXml(time)}">${escapeXml(String(sender))} ${added} ${escapeXml(String(emoji))}${escapeXml(reactedTo)}</reaction>`;
+}
+
+// =============================================================================
+// Resulting prompt context (what Mila reads):
+//
+//   <reaction id="42" sender="Шахруз" emoji="👍" action="added" time="11:37">
+//     Шахруз added 👍 on message tg:33823108:11705
+//   </reaction>
+//
+// `parseContent`, `escapeXml`, `formatLocalTime`, `TIMEZONE` are existing
+// helpers in formatter.ts — no new imports needed.
+// =============================================================================

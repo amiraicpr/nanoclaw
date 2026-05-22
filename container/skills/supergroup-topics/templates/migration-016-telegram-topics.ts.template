@@ -1,0 +1,95 @@
+/**
+ * TEMPLATE — copy to src/db/migrations/0XX-telegram-topics.ts and renumber.
+ *
+ * Telegram supergroup topic-name side-table.
+ *
+ * v3 group containers serve many sessions of the same supergroup, each pinned
+ * to a different forum topic (encoded as `telegram:<chat_id>:<topic_id>` in
+ * session.thread_id). The numeric topic id is opaque to the agent — humans
+ * call the topics "Books", "AI News", etc. Without a name lookup, an agent
+ * polling a fresh session has no way to know which topic it's responding in
+ * beyond a colon-separated integer.
+ *
+ * Populated by `scripts/fetch-telegram-topics.ts` (via the Telethon userbot
+ * in `telegram-scanner/`) on demand and on a daily cron. The `thread_id`
+ * column stores the **full encoded form** so it matches
+ * `session_routing.thread_id` and `messages_in.thread_id` directly — callers
+ * don't need to re-encode at lookup time.
+ *
+ * Update cadence: topics rarely change names; a daily refresh catches newly
+ * created topics and the occasional rename. Manual re-run is fine.
+ */
+import type Database from 'better-sqlite3';
+
+import type { Migration } from './index.js';
+
+export const migration0XX: Migration = {
+  version: 0, // <-- set to your real migration version
+  name: 'telegram-topics',
+  up(db: Database.Database) {
+    db.exec(`
+      CREATE TABLE telegram_topics (
+        chat_id    TEXT NOT NULL,
+        thread_id  TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        icon_emoji TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, thread_id)
+      );
+      CREATE INDEX idx_telegram_topics_thread ON telegram_topics(thread_id);
+    `);
+  },
+};
+
+/* ----------------------------------------------------------------------
+ * Companion CRUD helpers — drop into `src/db/telegram-topics.ts`.
+ *
+ * Reference implementation: commit 78c110c in mila-nanoclaw.
+ * --------------------------------------------------------------------*/
+
+/*
+import { getDb } from './connection.js';
+
+export interface TelegramTopicRow {
+  chat_id: string;
+  thread_id: string;
+  name: string;
+  icon_emoji: string | null;
+  updated_at: string;
+}
+
+export function getTopicName(threadId: string): string | null {
+  const row = getDb()
+    .prepare('SELECT name FROM telegram_topics WHERE thread_id = ?')
+    .get(threadId) as { name: string } | undefined;
+  return row?.name ?? null;
+}
+
+export function upsertTopic(
+  chatId: string,
+  threadId: string,
+  name: string,
+  iconEmoji: string | null,
+): void {
+  getDb()
+    .prepare(
+      `INSERT INTO telegram_topics (chat_id, thread_id, name, icon_emoji, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(chat_id, thread_id) DO UPDATE SET
+         name = excluded.name,
+         icon_emoji = excluded.icon_emoji,
+         updated_at = excluded.updated_at`,
+    )
+    .run(chatId, threadId, name, iconEmoji, new Date().toISOString());
+}
+
+export function listSupergroupChatIds(): string[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT platform_id FROM messaging_groups
+       WHERE is_group = 1 AND platform_id LIKE 'telegram:-100%'`,
+    )
+    .all() as Array<{ platform_id: string }>;
+  return rows.map((r) => r.platform_id);
+}
+*/

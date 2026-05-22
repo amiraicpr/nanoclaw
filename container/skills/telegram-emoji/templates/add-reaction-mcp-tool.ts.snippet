@@ -1,0 +1,93 @@
+// =============================================================================
+// add_reaction MCP tool (reference — likely already in your install)
+//
+// This tool ships with NanoClaw v2 core. If your install already exports
+// `addReaction` from container/agent-runner/src/mcp-tools/core.ts, you do NOT
+// need to add this — the snippet is here purely so the receiver can confirm
+// their version matches.
+//
+// File: container/agent-runner/src/mcp-tools/core.ts
+// =============================================================================
+
+const EMOJI_ALIAS: Record<string, string> = {
+  thumbs_up: '👍',  thumbsup: '👍',
+  thumbs_down: '👎', thumbsdown: '👎',
+  heart: '❤️',
+  fire: '🔥',
+  eyes: '👀',
+  check: '✅',  check_mark: '✅', white_check_mark: '✅',
+  cross: '❌', x: '❌',
+  poop: '💩',
+  party: '🎉', tada: '🎉',
+  thinking: '🤔',
+  cry: '😢', sob: '😢',
+  scream: '😱',
+  zap: '⚡', lightning: '⚡',
+};
+
+function normalizeReactionEmoji(input: string): string {
+  // If already a real emoji (non-ASCII), pass through.
+  if (/[^\x00-\x7F]/.test(input)) return input.trim();
+  const key = input.trim().toLowerCase().replace(/[\s-]/g, '_');
+  return EMOJI_ALIAS[key] ?? input;
+}
+
+export const addReaction: McpToolDefinition = {
+  tool: {
+    name: 'add_reaction',
+    description:
+      'Add an emoji reaction to a message. Pass the actual emoji character (e.g. "👍", "❤", "👀"). Common English names ("thumbs_up", "heart", "eyes", "check") are also accepted and translated. Telegram has a whitelist — non-whitelisted emoji are silently rejected by the platform.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        messageId: { type: 'integer', description: 'Message ID (the numeric id shown in messages)' },
+        emoji: {
+          type: 'string',
+          description:
+            'Unicode emoji character or English alias. Examples: "👍" or "thumbs_up", "❤" or "heart", "👀" or "eyes", "✅" or "check", "🔥" or "fire", "🎉" or "party".',
+        },
+      },
+      required: ['messageId', 'emoji'],
+    },
+  },
+  async handler(args) {
+    const seq = Number(args.messageId);
+    const rawEmoji = args.emoji as string;
+    if (!seq || !rawEmoji) return err('messageId and emoji are required');
+    const emoji = normalizeReactionEmoji(rawEmoji);
+
+    const sessionId = readCurrentSessionIdRequired();
+    const dbs = openSessionDbs(sessionId);
+    try {
+      const platformId = getMessageIdBySeqForSession(dbs.inbound, dbs.outbound, seq);
+      if (!platformId) return err(`Message #${seq} not found`);
+
+      const routing = getRoutingBySeqForSession(dbs.inbound, dbs.outbound, seq);
+      if (!routing || !routing.channel_type || !routing.platform_id) {
+        return err(`Cannot determine destination for message #${seq}`);
+      }
+
+      // Trim three-segment forum-topic ids back to chat:msg — Telegram's
+      // setMessageReaction expects two segments only.
+      const trimmedId = platformId.split(':').slice(0, 2).join(':');
+
+      const id = generateId();
+      writeMessageOutForSession(sessionId, {
+        id,
+        kind: 'chat',
+        platform_id: routing.platform_id,
+        channel_type: routing.channel_type,
+        thread_id: routing.thread_id,
+        content: JSON.stringify({ operation: 'reaction', messageId: trimmedId, emoji }),
+      });
+
+      log(`add_reaction: #${seq} → ${emoji} on ${platformId} [session=${sessionId}]`);
+      return ok(`Reaction queued for #${seq} as ${emoji}`);
+    } finally {
+      dbs.close();
+    }
+  },
+};
+
+// Register alongside the other core tools:
+//   registerTools([sendMessage, sendFile, editMessage, addReaction]);

@@ -1,0 +1,273 @@
+/**
+ * TEMPLATE — copy to container/agent-runner/src/mcp-tools/supervisor.ts and
+ * register the exported `supervisorTools` (or whatever your registry expects)
+ * in `mcp-tools/index.ts`.
+ *
+ * Cross-topic supervisor MCP tools — for General-session use.
+ *
+ * The agent in a General session is responsible for monitoring all sibling
+ * topic-sessions of the same agent-group. It already has read-only access to
+ * the host-written `/workspace/global/wiki/cross-topic-pulse.json` snapshot
+ * (refreshed every 10 min). These two tools deepen that capability:
+ *
+ *   • read_topic_activity(thread_id, limit)
+ *       → returns last N inbound + outbound messages of a sibling session,
+ *         compact format (timestamp, role, text-or-kind). Read-only.
+ *
+ *   • inject_topic_message(thread_id, text)
+ *       → injects a system-tagged chat message into a sibling session's
+ *         inbound.db, waking that session via the normal poll-loop path.
+ *         The target sees a `🛠 [Supervisor from General]: <text>` prompt.
+ *
+ * Both tools work only within the same agent-group container (the v3 model
+ * mounts all sessions at /workspace/sessions/<sess>/). They will fail if the
+ * caller is on the legacy v2 layout (one container per session) — by design,
+ * since v2 has no sibling sessions visible.
+ *
+ * The tools do not enforce that the caller is in General — that's a
+ * guideline (CLAUDE.local.md). Any session can technically invoke them.
+ */
+import { Database } from 'bun:sqlite';
+import fs from 'fs';
+import path from 'path';
+
+import { registerTools } from './server.js';
+import type { McpToolDefinition } from './types.js';
+
+const SESSIONS_ROOT = '/workspace/sessions';
+
+function log(msg: string): void {
+  console.error(`[mcp-tools] ${msg}`);
+}
+
+function ok(text: string) {
+  return { content: [{ type: 'text' as const, text }] };
+}
+
+function err(text: string) {
+  return { content: [{ type: 'text' as const, text: `Error: ${text}` }], isError: true };
+}
+
+/**
+ * Find a sibling session by its thread_id (e.g. "telegram:-1003952207901:178"
+ * or "telegram:-1003952207901"). We don't have a session_id directly — the
+ * caller passes the thread_id which the central DB maps to session_id. But
+ * from inside a container we don't have central DB access. Instead, we scan
+ * /workspace/sessions/* and find the one whose routing or content matches.
+ *
+ * Approach: each session has /workspace/sessions/<id>/inbound.db with a
+ * `sessions` table not present, OR routing in `routing` table. Probe each
+ * session's first inbound message for its threadId — that's the cheapest
+ * heuristic.
+ */
+function findSessionByThreadId(threadId: string): string | null {
+  if (!fs.existsSync(SESSIONS_ROOT)) return null;
+  const sessions = fs.readdirSync(SESSIONS_ROOT).filter((d) => d.startsWith('sess-'));
+  for (const sessionId of sessions) {
+    const inboundPath = path.join(SESSIONS_ROOT, sessionId, 'inbound.db');
+    if (!fs.existsSync(inboundPath)) continue;
+    let dbRef: Database | null = null;
+    try {
+      dbRef = new Database(inboundPath, { readonly: true });
+      const row = dbRef
+        .query("SELECT thread_id FROM messages_in WHERE thread_id IS NOT NULL LIMIT 1")
+        .get() as { thread_id: string } | undefined;
+      if (row?.thread_id === threadId) {
+        return sessionId;
+      }
+    } catch {
+      // ignore — DB may be locked or schema differs
+    } finally {
+      if (dbRef) {
+        try {
+          dbRef.close();
+        } catch {}
+      }
+    }
+  }
+  return null;
+}
+
+function shortPreview(content: string, maxLen = 240): string {
+  let text = content;
+  try {
+    const parsed = JSON.parse(content);
+    if (typeof parsed.text === 'string') text = parsed.text;
+    else if (parsed.operation === 'reaction') text = `(${parsed.emoji ?? '?'} reaction)`;
+    else if (typeof parsed._type === 'string') text = parsed.text ?? '(complex chat-sdk msg)';
+  } catch {
+    // raw string
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
+}
+
+export const readTopicActivity: McpToolDefinition = {
+  tool: {
+    name: 'read_topic_activity',
+    description:
+      'Read recent inbound (user→agent) and outbound (agent→user) messages from a sibling session in the same agent-group. Use from General-session to inspect what happened in a topic without entering the topic context. Returns compact JSON with timestamps, role, and short text preview. Read-only.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        thread_id: {
+          type: 'string',
+          description:
+            'Telegram thread identifier of the target session, e.g. "telegram:-1003952207901:178" for a topic, or "telegram:-1003952207901" for General.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max number of messages per direction to return. Default 10, max 50.',
+        },
+      },
+      required: ['thread_id'],
+    },
+  },
+  async handler(args) {
+    const threadId = args.thread_id as string;
+    const limit = Math.min(Math.max(Number(args.limit ?? 10), 1), 50);
+    if (!threadId) return err('thread_id is required');
+
+    const sessionId = findSessionByThreadId(threadId);
+    if (!sessionId) {
+      return err(
+        `No sibling session found with thread_id=${threadId} in this container. Sessions visible: ${
+          fs.existsSync(SESSIONS_ROOT) ? fs.readdirSync(SESSIONS_ROOT).join(', ') : '(none)'
+        }`,
+      );
+    }
+
+    const sessDir = path.join(SESSIONS_ROOT, sessionId);
+    const inboundPath = path.join(sessDir, 'inbound.db');
+    const outboundPath = path.join(sessDir, 'outbound.db');
+
+    type Row = { timestamp: string; content: string; kind?: string; role: string };
+    const rows: Row[] = [];
+
+    try {
+      if (fs.existsSync(inboundPath)) {
+        const db = new Database(inboundPath, { readonly: true });
+        try {
+          const inRows = db
+            .query(
+              `SELECT timestamp, kind, content FROM messages_in ORDER BY timestamp DESC LIMIT ?`,
+            )
+            .all(limit) as { timestamp: string; kind: string; content: string }[];
+          for (const r of inRows) rows.push({ ...r, role: 'inbound' });
+        } finally {
+          db.close();
+        }
+      }
+      if (fs.existsSync(outboundPath)) {
+        const db = new Database(outboundPath, { readonly: true });
+        try {
+          const outRows = db
+            .query(`SELECT timestamp, kind, content FROM messages_out ORDER BY timestamp DESC LIMIT ?`)
+            .all(limit) as { timestamp: string; kind: string; content: string }[];
+          for (const r of outRows) rows.push({ ...r, role: 'outbound' });
+        } finally {
+          db.close();
+        }
+      }
+    } catch (e) {
+      return err(`Failed to read session ${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+
+    rows.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+    const compact = rows.slice(0, limit * 2).map((r) => ({
+      ts: r.timestamp,
+      role: r.role,
+      kind: r.kind,
+      text: shortPreview(r.content),
+    }));
+
+    log(`read_topic_activity: thread=${threadId} session=${sessionId} returned=${compact.length}`);
+    return ok(
+      JSON.stringify(
+        {
+          thread_id: threadId,
+          session_id: sessionId,
+          messages: compact,
+        },
+        null,
+        2,
+      ),
+    );
+  },
+};
+
+export const injectTopicMessage: McpToolDefinition = {
+  tool: {
+    name: 'inject_topic_message',
+    description:
+      'Inject a supervisor-tagged message into a sibling session\'s inbound queue, waking that session. The target sees: `🛠 [Supervisor from General]: <your text>`. Use to unstick a stale topic, pass coordination context, or request a follow-up from a specific topic agent. The injection is logged as kind="chat" so the target processes it like a normal user message.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        thread_id: {
+          type: 'string',
+          description: 'Telegram thread identifier of the target session.',
+        },
+        text: {
+          type: 'string',
+          description: 'The instruction or context you want the target session to process.',
+        },
+      },
+      required: ['thread_id', 'text'],
+    },
+  },
+  async handler(args) {
+    const threadId = args.thread_id as string;
+    const text = args.text as string;
+    if (!threadId || !text) return err('thread_id and text are required');
+    if (text.length > 4000) return err('text too long (max 4000 chars)');
+
+    const sessionId = findSessionByThreadId(threadId);
+    if (!sessionId) return err(`No sibling session found with thread_id=${threadId}`);
+
+    const inboundPath = path.join(SESSIONS_ROOT, sessionId, 'inbound.db');
+    if (!fs.existsSync(inboundPath)) return err(`Target inbound.db not found: ${inboundPath}`);
+
+    const messageId = `supervisor-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const taggedText = `🛠 [Supervisor from General]: ${text}`;
+    const content = JSON.stringify({ text: taggedText, supervisor_injection: true });
+    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    let dbRef: Database | null = null;
+    try {
+      dbRef = new Database(inboundPath);
+      // Sanity check schema
+      const cols = dbRef
+        .query("PRAGMA table_info('messages_in')")
+        .all() as { name: string }[];
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has('id') || !colNames.has('content')) {
+        return err(`Schema mismatch in messages_in of session ${sessionId}`);
+      }
+
+      // Build INSERT — accommodate variations
+      const useTrigger = colNames.has('trigger');
+      const sql = useTrigger
+        ? `INSERT INTO messages_in (id, kind, timestamp, content, trigger, status) VALUES ($id, 'chat', $ts, $content, 1, 'pending')`
+        : `INSERT INTO messages_in (id, kind, timestamp, content, status) VALUES ($id, 'chat', $ts, $content, 'pending')`;
+      dbRef.query(sql).run({ $id: messageId, $ts: now, $content: content });
+    } catch (e) {
+      return err(`Failed to inject: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (dbRef) {
+        try {
+          dbRef.close();
+        } catch {}
+      }
+    }
+
+    // Touch the target session's heartbeat path? The multi-poll loop sees the
+    // new pending row on its next tick (~1s) so no manual wake needed.
+    log(`inject_topic_message: thread=${threadId} session=${sessionId} msg=${messageId} len=${text.length}`);
+    return ok(
+      `✓ Injected supervisor message into session ${sessionId} (msg_id=${messageId}). Target will see it as a normal chat-kind inbound on the next poll tick (~1s).`,
+    );
+  },
+};
+
+registerTools([readTopicActivity, injectTopicMessage]);

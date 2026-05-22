@@ -1,0 +1,10 @@
+# Python dependencies for the telegram-userbot bundle.
+# Tested on Python 3.12. Install with:
+#   python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
+
+telethon>=1.36
+mcp>=1.0
+httpx>=0.27
+
+# Only required for qr_reauth.py. Remove if you'll always auth via phone-code.
+qrcode[pil]>=7.4

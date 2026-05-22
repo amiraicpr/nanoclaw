@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TEMPLATE — copy to ~/Library/LaunchAgents/com.<your-namespace>.fetch-telegram-topics.plist
+  and replace __INSTALL_ROOT__ with the absolute path of your nanoclaw install
+  (e.g. /Users/alice/nanoclaw/milena-nanoclaw).
+
+  Then:
+    launchctl load ~/Library/LaunchAgents/com.<your-namespace>.fetch-telegram-topics.plist
+    launchctl start com.<your-namespace>.fetch-telegram-topics   # first manual run
+
+  The cron picks newly created topics and renames once per day at 04:30 local.
+  Adjust StartCalendarInterval as you like.
+
+  Linux equivalent: a systemd user-timer with OnCalendar=*-*-* 04:30:00 firing a
+  oneshot service that runs `pnpm exec tsx scripts/fetch-telegram-topics.ts`.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nanoclaw.fetch-telegram-topics</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__INSTALL_ROOT__/scripts/fetch-telegram-topics-cron.sh</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>4</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__INSTALL_ROOT__/logs/fetch-telegram-topics.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__INSTALL_ROOT__/logs/fetch-telegram-topics.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>
+<!--
+  fetch-telegram-topics-cron.sh is a thin wrapper. A minimal version:
+
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "$(dirname "$0")/.."
+    export NODE_OPTIONS=""
+    exec pnpm exec tsx scripts/fetch-telegram-topics.ts
+
+  Make it executable: chmod +x scripts/fetch-telegram-topics-cron.sh
+-->

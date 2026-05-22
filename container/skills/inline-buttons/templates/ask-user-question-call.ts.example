@@ -1,0 +1,56 @@
+// Inline-buttons skill — typical ask_user_question calls.
+// Copy-paste into agent code; not a real .ts module (lives in templates/).
+
+// 1. Simple yes / no / later confirmation
+await mcp__nanoclaw__ask_user_question({
+  title: 'Публикация',
+  question: 'Подтверждаешь публикацию в канал?',
+  options: [
+    { label: '✅ Да', style: 'success' },
+    { label: '❌ Нет', style: 'danger' },
+    { label: '⏰ Позже' },
+  ],
+  timeout: 600,
+});
+
+// 2. Draft action — create / edit / cancel
+await mcp__nanoclaw__ask_user_question({
+  title: 'Черновик задачи',
+  question:
+    '«Позвонить Ивану — завтра 14:00, Inbox, p4».\nСоздаём в Todoist или правим?',
+  options: [
+    { label: '✅ Создать', selectedLabel: '✅ Создаю в Todoist', value: 'create', style: 'success' },
+    { label: '✏️ Редактировать', value: 'edit', style: 'primary' },
+    { label: '❌ Отмена', value: 'cancel', style: 'danger' },
+  ],
+});
+
+// 3. Route a piece of content — wiki vs chat vs skip
+await mcp__nanoclaw__ask_user_question({
+  title: 'Куда это?',
+  question: 'Заносим в вики, оставляем как разговор, или пропускаем?',
+  options: [
+    { label: '✍️ В вики', value: 'wiki:ingest', style: 'success' },
+    { label: '💬 Разговор', value: 'chat:keep', style: 'primary' },
+    { label: '⏭ Пропустить', value: 'skip' },
+  ],
+});
+
+// 4. "Что дальше" menu — always 2–4 concrete next steps
+await mcp__nanoclaw__ask_user_question({
+  title: 'Что дальше?',
+  question: 'Закончила обзор. Куда движемся?',
+  options: [
+    { label: '📝 Сделать саммари', value: 'summary' },
+    { label: '📤 Опубликовать', value: 'publish', style: 'primary' },
+    { label: '🗓 На завтра', value: 'tomorrow' },
+    { label: '✋ Я скажу сам', value: 'manual' },
+  ],
+});
+
+// Notes
+// • Always emoji-prefix labels — channels that don't render `style` natively
+//   (e.g. @chat-adapter/telegram@4.26.0) still convey colour intent via emoji.
+// • value defaults to label if omitted; selectedLabel defaults to label.
+// • style accepts "success" | "danger" | "primary" | "default".
+//   "success" is the agent-friendly synonym; SDK maps it to "primary" internally.

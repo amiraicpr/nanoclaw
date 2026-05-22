@@ -1,0 +1,6 @@
+node_modules/
+bun.lock
+wiki-mcp.log
+wiki-mcp.error.log
+wiki-sync.log
+wiki-sync.error.log

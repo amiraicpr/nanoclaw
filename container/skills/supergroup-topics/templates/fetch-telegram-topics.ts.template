@@ -1,0 +1,139 @@
+/**
+ * TEMPLATE — copy to scripts/fetch-telegram-topics.ts.
+ *
+ * EDIT BEFORE USE: the hardcoded `pythonBin` path lower in the file points
+ * at Mila's telegram-scanner venv (/Users/milagpt/.../python3.12). Replace
+ * with your own venv path, or fall back to system python3 if your Telethon
+ * version on the system matches the userbot session schema.
+ *
+ * Fetch Telegram forum-topic names from every registered supergroup and
+ * upsert them into the `telegram_topics` side-table.
+ *
+ * Resolution chain:
+ *   1. `listSupergroupChatIds()` — pull every `telegram:-100…` platform_id
+ *      from messaging_groups.
+ *   2. Spawn `python3 scripts/_fetch-topics.py <bare_chat_ids…>` which reuses
+ *      the telegram-scanner userbot session + Keychain creds to call
+ *      `GetForumTopicsRequest` per chat. Output is one JSON document.
+ *   3. For each topic returned, encode the full thread_id as
+ *      `telegram:<chat_id>:<topic_id>` and upsert.
+ *
+ * Why a Python helper? telegram-scanner only exposes its tools over MCP
+ * stdio, designed for in-container agents. A standalone Python that loads
+ * the same Telethon session is the cheapest reuse — no new HTTP surface,
+ * and we don't touch the running scanner process.
+ *
+ * Usage:
+ *   NODE_OPTIONS="" pnpm exec tsx scripts/fetch-telegram-topics.ts
+ */
+import { spawnSync } from 'child_process';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+import { DATA_DIR } from '../src/config.js';
+import { initDb, closeDb } from '../src/db/connection.js';
+import { runMigrations } from '../src/db/migrations/index.js';
+import { listSupergroupChatIds, upsertTopic } from '../src/db/telegram-topics.js';
+
+interface FetchResult {
+  chat_id: string;
+  ok: boolean;
+  is_forum?: boolean;
+  topics?: Array<{ id: number | null; title: string | null; icon_emoji: string | null }>;
+  error?: string;
+}
+
+interface FetchEnvelope {
+  results: FetchResult[];
+  fatal?: string;
+}
+
+function extractBareChatId(platformId: string): string {
+  // `telegram:-1003766101438` -> `-1003766101438`. Defensive split in case
+  // some future channel encodes additional segments.
+  const idx = platformId.indexOf(':');
+  return idx === -1 ? platformId : platformId.slice(idx + 1);
+}
+
+async function run(): Promise<void> {
+  const dbPath = path.join(DATA_DIR, 'v2.db');
+  const db = initDb(dbPath);
+  runMigrations(db);
+
+  const supergroups = listSupergroupChatIds();
+  if (supergroups.length === 0) {
+    console.log('No telegram:-100… supergroups in messaging_groups. Nothing to do.');
+    closeDb();
+    return;
+  }
+
+  console.log(`Fetching topics for ${supergroups.length} supergroup(s):`);
+  for (const sg of supergroups) console.log(`  ${sg}`);
+
+  const bareIds = supergroups.map(extractBareChatId);
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const pyScript = path.join(scriptDir, '_fetch-topics.py');
+  // Use the telegram-scanner venv's python so we hit the same Telethon
+  // version that wrote the session file — system python may have an older
+  // Telethon with an incompatible session schema (observed: "too many values
+  // to unpack (expected 5)" on system python 3.9 / Telethon 1.42 vs the
+  // 1.43+ session in the venv).
+  const pythonBin = '/Users/milagpt/nanoclaw/telegram-scanner/.venv/bin/python3.12';
+  const proc = spawnSync(pythonBin, [pyScript, ...bareIds], {
+    encoding: 'utf-8',
+    // 60s should be plenty even with cold session start (~5s) + 8 chats * ~1s
+    timeout: 120_000,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+
+  if (proc.status !== 0) {
+    console.error(`_fetch-topics.py exited with status ${proc.status}`);
+    closeDb();
+    process.exit(proc.status ?? 1);
+  }
+
+  let envelope: FetchEnvelope;
+  try {
+    envelope = JSON.parse(proc.stdout) as FetchEnvelope;
+  } catch (err) {
+    console.error('Failed to parse _fetch-topics.py output:', err);
+    console.error('Raw stdout:', proc.stdout.slice(0, 1000));
+    closeDb();
+    process.exit(1);
+  }
+
+  if (envelope.fatal) {
+    console.error('Fatal error from Python helper:', envelope.fatal);
+    closeDb();
+    process.exit(1);
+  }
+
+  let totalUpserts = 0;
+  for (const r of envelope.results) {
+    const chatId = `telegram:${r.chat_id}`;
+    if (!r.ok) {
+      console.warn(`  ${chatId}: ERROR — ${r.error}`);
+      continue;
+    }
+    if (!r.is_forum) {
+      console.log(`  ${chatId}: not a forum (0 topics)`);
+      continue;
+    }
+    const topics = r.topics ?? [];
+    for (const t of topics) {
+      if (t.id == null || !t.title) continue;
+      const fullThreadId = `${chatId}:${t.id}`;
+      upsertTopic(chatId, fullThreadId, t.title, t.icon_emoji);
+      totalUpserts++;
+    }
+    console.log(`  ${chatId}: ${topics.length} topic(s) upserted`);
+  }
+
+  console.log(`Done. Upserted ${totalUpserts} topic row(s).`);
+  closeDb();
+}
+
+run().catch((err) => {
+  console.error('fetch-telegram-topics failed:', err);
+  process.exit(1);
+});

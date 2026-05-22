@@ -1,0 +1,38 @@
+# Example — per-topic routing rules
+
+A small, focused subset of `CLAUDE.local.md`: just the routing table the agent re-reads at the top of every turn. Useful when your supergroup has many topics and you want a single, dense reference the agent can grep without loading the full overlay.
+
+Drop this into `groups/<your-agent-group>/topics.md` and add a one-liner to `CLAUDE.local.md` pointing here:
+
+> Routing: re-read `topics.md` at turn start to decide which mode applies for the current `thread_id`.
+
+---
+
+```markdown
+# Topic routing — <supergroup-name>
+
+| thread_id                                 | topic_name          | Role                  | What to do                                              |
+|-------------------------------------------|---------------------|-----------------------|---------------------------------------------------------|
+| `telegram:-1003766101438`                 | (General)           | supervisor            | Coordinate. No autonomous posts. Use cron + cancel-card. |
+| `telegram:-1003766101438:178`             | Books               | reading-curator       | Track reading lists. Reply only when the user asks.      |
+| `telegram:-1003766101438:212`             | AI News             | curator + summariser  | Post the daily 09:00 AI news digest with cancel-card.    |
+| `telegram:-1003766101438:284`             | Client — TeamAvia   | mentor + sales        | Use the sales-mentor playbook; log to clients/teamavia.  |
+| `telegram:-1003766101438:286`             | Client — CPR        | mentor + sales        | Same playbook, separate file clients/cpr.                |
+| `telegram:-1003766101438:332`             | inbox               | curator               | Sort raw material into projects/. Delegate via a2a.      |
+
+## Update protocol
+
+When the daily topic-fetch cron picks up a new topic id, append a new row to this table on the next session-end. Do not invent rows — wait for the cron to confirm a topic_name.
+
+## When `topic_name` is "(unknown)"
+
+This means the cron has not seen this topic yet (it runs once daily at 04:30 local). Until the next cron tick:
+
+1. Look at the topic icon or the first message in the topic for a hint.
+2. If still ambiguous, ask the operator in one short line: «Новый топик `:425`, как назовём его и какая роль?»
+3. Do not assume General behaviour — it is almost certainly a new topic with a specific intent.
+```
+
+---
+
+This file is just an overlay table. The actual behaviour for each role lives in skill files and the main `CLAUDE.local.md`.

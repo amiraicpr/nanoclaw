@@ -1,0 +1,188 @@
+"""Tenant config loader for the voice/document bridge.
+
+Each NanoClaw install registers itself by dropping a TOML file into
+`telegram-scanner/tenants/<name>.toml`. At startup we load all of them, query
+each install's central DB (read-only) for its supergroup chat_ids and route
+every Telethon event by chat_id back to the right tenant.
+
+Refresh runs in the background every REFRESH_INTERVAL_SEC seconds so new
+supergroups added by the operator (rows in `messaging_groups` with
+`platform_id LIKE 'telegram:-100%'`) get picked up without a scanner restart.
+
+This module intentionally has no Telethon dependency — the bridge module
+owns the client and only asks us "which tenant claims this chat_id?".
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+logger = logging.getLogger("voice-bridge.config")
+
+REFRESH_INTERVAL_SEC = 15 * 60  # 15 minutes
+TENANTS_DIR = Path(__file__).parent / "tenants"
+
+
+@dataclass
+class TenantConfig:
+    """One NanoClaw install's view of the bridge."""
+
+    name: str
+    db_path: str
+    env_path: str
+    webhook_url: str
+    cache_dir: str
+    bot_user_id: int
+    # When auto_discover is True we query db_path for supergroup ids.
+    # When False (or db_path missing) we use the explicit chat_ids list.
+    auto_discover: bool = True
+    chat_ids_explicit: list[int] = field(default_factory=list)
+    # Populated by reload(); union of explicit + discovered.
+    chat_ids: list[int] = field(default_factory=list)
+
+    @classmethod
+    def from_toml(cls, path: Path) -> "TenantConfig":
+        with path.open("rb") as f:
+            doc = tomllib.load(f)
+        install = doc.get("install") or {}
+        supergroups = doc.get("supergroups") or {}
+        name = install.get("name") or path.stem
+        return cls(
+            name=name,
+            db_path=str(install.get("db_path", "")),
+            env_path=str(install.get("env_path", "")),
+            webhook_url=str(install.get(
+                "webhook_url", "http://localhost:3000/webhook/telegram",
+            )),
+            cache_dir=str(install.get("cache_dir", "")),
+            bot_user_id=int(install.get("bot_user_id", 0)),
+            auto_discover=bool(supergroups.get("auto_discover", True)),
+            chat_ids_explicit=[int(x) for x in supergroups.get("chat_ids", [])],
+        )
+
+    def discover(self) -> list[int]:
+        """Read this install's central DB and extract supergroup chat_ids.
+
+        Returns the explicit list if auto_discover is False, the union
+        (explicit + discovered) otherwise. Failures fall back to whatever
+        explicit ids were configured so a transient DB error doesn't
+        un-subscribe a healthy tenant.
+        """
+        result: set[int] = set(self.chat_ids_explicit)
+        if not self.auto_discover:
+            return sorted(result)
+        if not self.db_path or not os.path.exists(self.db_path):
+            logger.warning(
+                "tenant=%s: db_path missing or unset (%s); using explicit chat_ids only",
+                self.name, self.db_path,
+            )
+            return sorted(result)
+        try:
+            # Read-only URI so we never accidentally lock the install's DB.
+            uri = f"file:{self.db_path}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+                cur = conn.execute(
+                    "SELECT DISTINCT mg.platform_id "
+                    "FROM messaging_groups mg "
+                    "JOIN messaging_group_agents mga "
+                    "  ON mga.messaging_group_id = mg.id "
+                    "WHERE mg.platform_id LIKE 'telegram:-100%' "
+                    "  AND mg.is_group = 1"
+                )
+                rows = cur.fetchall()
+            for (platform_id,) in rows:
+                try:
+                    chat_id = int(platform_id.replace("telegram:", ""))
+                except (ValueError, AttributeError):
+                    continue
+                result.add(chat_id)
+        except sqlite3.Error as e:
+            logger.warning("tenant=%s: discovery query failed: %s", self.name, e)
+        return sorted(result)
+
+
+class TenantRegistry:
+    """In-memory map of chat_id → TenantConfig with periodic refresh."""
+
+    def __init__(self, tenants_dir: Path = TENANTS_DIR) -> None:
+        self.tenants_dir = tenants_dir
+        self._tenants: dict[str, TenantConfig] = {}
+        self._chat_index: dict[int, TenantConfig] = {}
+
+    def load_all(self) -> None:
+        """Load every tenants/*.toml file. Called once at startup."""
+        if not self.tenants_dir.exists():
+            logger.warning(
+                "Tenants dir %s does not exist — bridge will not subscribe to any chat",
+                self.tenants_dir,
+            )
+            self._tenants = {}
+            return
+        loaded: dict[str, TenantConfig] = {}
+        for path in sorted(self.tenants_dir.glob("*.toml")):
+            try:
+                cfg = TenantConfig.from_toml(path)
+                loaded[cfg.name] = cfg
+                logger.info("Loaded tenant: %s (from %s)", cfg.name, path.name)
+            except Exception as e:  # noqa: BLE001
+                logger.error("Failed to load tenant config %s: %s", path, e)
+        self._tenants = loaded
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Re-run auto-discovery for every tenant and rebuild the chat index."""
+        new_index: dict[int, TenantConfig] = {}
+        for tenant in self._tenants.values():
+            chat_ids = tenant.discover()
+            tenant.chat_ids = chat_ids
+            for cid in chat_ids:
+                # First tenant wins on collision (unlikely — different installs
+                # shouldn't share supergroups). Log a warning if it happens.
+                if cid in new_index and new_index[cid].name != tenant.name:
+                    logger.warning(
+                        "chat_id %s claimed by both %s and %s — keeping %s",
+                        cid, new_index[cid].name, tenant.name, new_index[cid].name,
+                    )
+                    continue
+                new_index[cid] = tenant
+            logger.info(
+                "Auto-discovered %d supergroups for %s",
+                len(chat_ids), tenant.name,
+            )
+        self._chat_index = new_index
+
+    def all_chat_ids(self) -> list[int]:
+        return sorted(self._chat_index.keys())
+
+    def get_tenant_for_chat(self, chat_id: int) -> TenantConfig | None:
+        return self._chat_index.get(chat_id)
+
+    def tenants(self) -> Iterable[TenantConfig]:
+        return self._tenants.values()
+
+
+# Module-level singleton — bridge calls load_all() once and asks queries
+# directly. Periodic refresh is started by start_refresh_task().
+registry = TenantRegistry()
+
+
+async def _refresh_loop() -> None:
+    while True:
+        await asyncio.sleep(REFRESH_INTERVAL_SEC)
+        try:
+            registry.refresh()
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Tenant refresh failed: %s", e)
+
+
+def start_refresh_task(loop: asyncio.AbstractEventLoop | None = None) -> asyncio.Task:
+    """Schedule periodic re-discovery on the running loop."""
+    loop = loop or asyncio.get_event_loop()
+    return loop.create_task(_refresh_loop())

@@ -1,0 +1,42 @@
+// Inline-buttons skill — send_card with multi-button actions.
+// Unlike ask_user_question, send_card returns immediately — agent doesn't
+// pause its turn waiting for a tap. Use when the user's response can land
+// later, interleaved with the agent's ongoing work.
+
+await mcp__nanoclaw__send_card({
+  card: {
+    title: '📨 Черновик ответа Ивану',
+    description:
+      'Привет! Подтверждаю встречу на 15:00 в офисе. Возьму с собой\nдоговор и кофе. — Шахруз',
+    actions: [
+      {
+        id: 'gmail:send',
+        label: '✅ Отправить',
+        value: 'send',
+        style: 'success',
+      },
+      {
+        id: 'gmail:edit',
+        label: '✏️ Редактировать',
+        value: 'edit',
+        style: 'primary',
+      },
+      {
+        id: 'gmail:delete',
+        label: '🗑 Удалить',
+        value: 'delete',
+        style: 'danger',
+      },
+    ],
+  },
+  fallbackText:
+    'Черновик ответа Ивану готов. Команды: send / edit / delete.',
+});
+
+// Compared with ask_user_question:
+// • Non-blocking — agent's turn ends after send_card returns.
+// • User taps land later as a normal callback_query → router → next turn.
+// • Good for "look at this, react when you can" rather than "I'm stuck
+//   until you decide".
+//
+// If you need a synchronous answer, use ask_user_question instead.

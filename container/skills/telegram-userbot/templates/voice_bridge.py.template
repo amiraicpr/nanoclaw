@@ -1,0 +1,488 @@
+# ════════════════════════════════════════════════════════════════════════════
+# voice_bridge.py — telegram-userbot skill template
+# EDIT BEFORE USE:
+#   1. Search for `<HOST_USER>` (used only on macOS Keychain fallback for
+#      DEEPGRAM_API_KEY). On Linux either set DEEPGRAM_API_KEY in the env
+#      or in the tenant's .env file.
+#   2. No other host-specific paths in this file. Tenant routing is data-
+#      driven via tenants/*.toml — see voice_bridge_config.py.
+# Provenance: ~/nanoclaw/telegram-scanner/voice_bridge.py
+#             (origin commits bf500ba, d09e3d4)
+# ════════════════════════════════════════════════════════════════════════════
+"""Userbot voice / document bridge — relays attachments from forum supergroups
+to per-tenant nanoclaw webhooks.
+
+Reason: Telegram Bot API does not push voice messages to bots in forum-mode
+supergroups even with `can_read_all_group_messages: true`. Text-with-@mention
+works, raw voice does not. This bridge uses the existing Telethon userbot
+(telegram-scanner) to capture voice from the same chats and post a synthetic
+Bot API `Update` to the right install's webhook so the agent treats it like a
+normal text inbound carrying the transcript.
+
+Multi-tenant: each NanoClaw install drops a `tenants/<name>.toml` file (see
+voice_bridge_config.py). At runtime we look up the tenant for `event.chat_id`
+and use that tenant's webhook, cache dir, deepgram key, etc. A single Telethon
+userbot session can serve any number of tenants — we just subscribe to the
+union of their supergroup chat ids.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import subprocess
+import time
+from typing import Any
+
+import httpx
+from telethon import events
+from telethon.tl.types import MessageService
+
+from voice_bridge_config import TenantConfig, registry, start_refresh_task
+
+logger = logging.getLogger("voice-bridge")
+
+
+# Per-tenant Deepgram key cache. Keyed by tenant name; populated lazily on
+# first voice in that tenant's chats. Same lookup strategy as before
+# (env → .env → Keychain), now scoped to the tenant's env_path.
+_DEEPGRAM_KEYS: dict[str, str | None] = {}
+
+
+def _read_deepgram_key(tenant: TenantConfig) -> str | None:
+    cached = _DEEPGRAM_KEYS.get(tenant.name, "__unset__")
+    if cached != "__unset__":
+        return cached  # type: ignore[return-value]
+
+    # 1. Process env wins (typically set in launchd plist for backward compat).
+    key = os.environ.get("DEEPGRAM_API_KEY")
+    if key:
+        _DEEPGRAM_KEYS[tenant.name] = key
+        return key
+
+    # 2. Tenant's install .env
+    if tenant.env_path:
+        try:
+            with open(tenant.env_path) as f:
+                for line in f:
+                    if line.startswith("DEEPGRAM_API_KEY="):
+                        key = line.strip().split("=", 1)[1]
+                        _DEEPGRAM_KEYS[tenant.name] = key
+                        return key
+        except FileNotFoundError:
+            pass
+
+    # 3. macOS Keychain (shared — first install we set this up for wins)
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password",
+             "-a", os.environ.get("USER", "<HOST_USER>"),
+             "-s", "nanoclaw-deepgram-api-key", "-w"],
+            capture_output=True, text=True, check=False,
+        )
+        if out.returncode == 0:
+            key = out.stdout.strip()
+            _DEEPGRAM_KEYS[tenant.name] = key
+            return key
+    except Exception:  # noqa: BLE001
+        pass
+
+    _DEEPGRAM_KEYS[tenant.name] = None
+    return None
+
+
+# Dedup window: if the bot ALSO delivers the same message via webhook (rare
+# but possible if Telegram changes behavior), skip the userbot copy so the
+# agent doesn't see double. Key = (chat_id, msg_id). TTL 60s.
+_seen: dict[tuple[int, int], float] = {}
+_SEEN_TTL = 60.0
+
+
+def _prune_seen(now: float) -> None:
+    for k in [k for k, t in _seen.items() if now - t > _SEEN_TTL]:
+        del _seen[k]
+
+
+async def _transcribe_voice(file_path: str, tenant: TenantConfig) -> str:
+    """Deepgram nova-2 RU transcription. Returns empty string on failure."""
+    key = _read_deepgram_key(tenant)
+    if not key:
+        logger.warning(
+            "tenant=%s: DEEPGRAM_API_KEY missing — voice will be relayed without transcript",
+            tenant.name,
+        )
+        return ""
+    try:
+        with open(file_path, "rb") as f:
+            data = f.read()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.post(
+                "https://api.deepgram.com/v1/listen?model=nova-2&language=ru&punctuate=true",
+                headers={
+                    "Authorization": f"Token {key}",
+                    "Content-Type": "audio/ogg",
+                },
+                content=data,
+            )
+            j = r.json()
+            return j["results"]["channels"][0]["alternatives"][0]["transcript"]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Deepgram transcription failed (tenant=%s): %s", tenant.name, e)
+        return ""
+
+
+async def _post_update(payload: dict[str, Any], webhook_url: str) -> int:
+    """POST a synthetic Telegram Bot API Update to a tenant's webhook."""
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.post(webhook_url, json=payload)
+        return r.status_code
+
+
+def _extract_thread_id(msg) -> int | None:
+    """Extract forum topic thread_id from a Telethon Message.
+
+    Tries multiple paths because Telethon's MessageReplyHeader fields vary
+    across forwarded vs direct posts vs replies-within-topic. Order:
+
+    1. reply_to.reply_to_top_id (the topic root msg id — always set for
+       any post inside a non-General forum topic, including forwarded ones)
+    2. reply_to.forum_topic flag + reply_to_msg_id
+    3. Forum-mode chat fallback — if msg.chat.forum is True and reply_to
+       has any reply_to_msg_id, assume it's the topic id (covers cases
+       where Telethon's forum_topic flag is unset for forwarded messages)
+
+    Returns None for messages in General topic (no reply_to in forum mode).
+    """
+    rt = getattr(msg, "reply_to", None)
+    if rt is None:
+        return None
+
+    top_id = getattr(rt, "reply_to_top_id", None)
+    if top_id:
+        return top_id
+
+    if getattr(rt, "forum_topic", False):
+        mid = getattr(rt, "reply_to_msg_id", None)
+        if mid:
+            return mid
+
+    chat = getattr(msg, "chat", None)
+    if chat is not None and getattr(chat, "forum", False):
+        mid = getattr(rt, "reply_to_msg_id", None)
+        if mid:
+            logger.info("voice-bridge: fallback thread detection via chat.forum, mid=%s", mid)
+            return mid
+
+    return None
+
+
+def _resolve_tenant(event) -> TenantConfig | None:
+    """Look up which tenant claims this event's chat_id."""
+    tenant = registry.get_tenant_for_chat(event.chat_id)
+    if tenant is None:
+        # Telethon delivered an event for a chat we never subscribed to —
+        # shouldn't happen unless someone added a chat between refreshes
+        # via a different filter. Log once and drop.
+        logger.debug(
+            "voice-bridge: no tenant claims chat_id=%s, dropping event",
+            event.chat_id,
+        )
+    return tenant
+
+
+async def _handle_voice(event) -> None:
+    msg = event.message
+    if isinstance(msg, MessageService):
+        return
+    if not msg.voice:
+        return  # MVP: voice only
+
+    tenant = _resolve_tenant(event)
+    if tenant is None:
+        return
+
+    # Filter our own bot's outbound (if Telegram echoes it via userbot view)
+    if event.sender_id == tenant.bot_user_id:
+        return
+
+    now = time.time()
+    _prune_seen(now)
+    key = (event.chat_id, msg.id)
+    if key in _seen:
+        return
+    _seen[key] = now
+
+    # Download voice to /tmp
+    file_path = f"/tmp/voice-bridge-{event.chat_id}-{msg.id}.oga"
+    try:
+        await msg.download_media(file=file_path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Voice download failed chat=%s msg=%s: %s", event.chat_id, msg.id, e)
+        return
+
+    transcript = await _transcribe_voice(file_path, tenant)
+    try:
+        os.unlink(file_path)
+    except OSError:
+        pass
+
+    # Resolve sender (best effort — may be None for hidden senders)
+    try:
+        sender = await event.get_sender()
+        sender_name = (
+            getattr(sender, "first_name", None)
+            or getattr(sender, "username", None)
+            or "User"
+        )
+        sender_id = event.sender_id or 0
+        is_bot = bool(getattr(sender, "bot", False))
+    except Exception:  # noqa: BLE001
+        sender_name, sender_id, is_bot = "User", event.sender_id or 0, False
+
+    duration = 0
+    for attr in (msg.voice.attributes or []):
+        if hasattr(attr, "duration"):
+            duration = int(attr.duration)
+            break
+
+    text_body = (
+        f"🎙️ [{duration}s voice via userbot]: {transcript}"
+        if transcript
+        else f"🎙️ [{duration}s voice via userbot — transcription unavailable]"
+    )
+
+    update: dict[str, Any] = {
+        "update_id": secrets.randbelow(2**31 - 1) + 1,
+        "message": {
+            # Offset bot-side message_id space by +10^9 to avoid colliding
+            # with real bot-API msg_ids in any downstream dedup keyed on
+            # (chat_id, message_id).
+            "message_id": msg.id + 1_000_000_000,
+            "from": {
+                "id": sender_id,
+                "is_bot": is_bot,
+                "first_name": sender_name,
+            },
+            "chat": {
+                "id": event.chat_id,
+                "type": "supergroup",
+                "is_forum": True,
+            },
+            "date": int(msg.date.timestamp()),
+            "text": text_body,
+        },
+    }
+    thread_id = _extract_thread_id(msg)
+    if thread_id is not None:
+        update["message"]["message_thread_id"] = thread_id
+        update["message"]["is_topic_message"] = True
+
+    try:
+        status = await _post_update(update, tenant.webhook_url)
+        logger.info(
+            "Voice bridge → tenant=%s POST status=%s chat=%s msg=%s thread=%s sender=%s len=%d",
+            tenant.name, status, event.chat_id, msg.id, thread_id, sender_id, len(transcript),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("Voice bridge POST failed (tenant=%s): %s", tenant.name, e)
+
+
+async def _handle_document(event) -> None:
+    """Handle non-voice attachments (video, audio, document/PDF/etc) that
+    Bot API doesn't deliver in forum-mode supergroups. Downloads file to the
+    tenant's shared cache dir (mounted into agent containers), then posts a
+    synthetic text Bot API update so the agent sees a normal text inbound
+    that includes the local file path.
+    """
+    msg = event.message
+    if isinstance(msg, MessageService):
+        return
+    if msg.voice:
+        return  # voice handled separately
+    if not (
+        msg.document
+        or msg.video
+        or msg.audio
+        or msg.photo
+        or getattr(msg, "video_note", None)
+    ):
+        return
+
+    tenant = _resolve_tenant(event)
+    if tenant is None:
+        return
+
+    if event.sender_id == tenant.bot_user_id:
+        return
+
+    now = time.time()
+    _prune_seen(now)
+    key = (event.chat_id, msg.id)
+    if key in _seen:
+        return
+    _seen[key] = now
+
+    # Determine attachment kind + reasonable extension
+    kind = "document"
+    ext = "bin"
+    media = None
+    if msg.video:
+        kind, ext, media = "video", "mp4", msg.video
+    elif msg.audio:
+        kind, ext, media = "audio", "mp3", msg.audio
+    elif msg.document:
+        media = msg.document
+        mime = getattr(media, "mime_type", "") or ""
+        if "pdf" in mime:
+            ext = "pdf"
+        elif "audio" in mime:
+            ext, kind = mime.split("/")[-1].split(";")[0], "audio"
+        elif "video" in mime:
+            ext, kind = mime.split("/")[-1].split(";")[0], "video"
+        elif "image" in mime:
+            ext, kind = mime.split("/")[-1].split(";")[0], "image"
+        else:
+            for attr in (media.attributes or []):
+                if hasattr(attr, "file_name") and attr.file_name:
+                    fn = attr.file_name
+                    if "." in fn:
+                        ext = fn.rsplit(".", 1)[-1].lower()[:8]
+                    break
+    elif msg.photo:
+        kind, ext, media = "image", "jpg", msg.photo
+    elif getattr(msg, "video_note", None):
+        kind, ext, media = "video_note", "mp4", msg.video_note
+
+    if media is None:
+        return
+
+    file_size = getattr(media, "size", None) or 0
+    if file_size > 500 * 1024 * 1024:  # 500 MB hard cap
+        logger.warning(
+            "document-bridge: skipping oversized file chat=%s msg=%s size=%dMB",
+            event.chat_id, msg.id, file_size // (1024 * 1024),
+        )
+        return
+
+    # Tenant-scoped cache dir mounted as /workspace/global/wiki/cache/document-bridge
+    # inside that install's containers.
+    cache_dir_host = tenant.cache_dir
+    cache_dir_container = "/workspace/global/wiki/cache/document-bridge"
+    if not cache_dir_host:
+        logger.warning(
+            "document-bridge: tenant=%s has no cache_dir configured, skipping",
+            tenant.name,
+        )
+        return
+    os.makedirs(cache_dir_host, exist_ok=True)
+    file_name_safe = f"{event.chat_id}-{msg.id}.{ext}"
+    file_host = os.path.join(cache_dir_host, file_name_safe)
+    file_container = os.path.join(cache_dir_container, file_name_safe)
+
+    try:
+        await msg.download_media(file=file_host)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "document-bridge download failed chat=%s msg=%s kind=%s: %s",
+            event.chat_id, msg.id, kind, e,
+        )
+        return
+
+    try:
+        sender = await event.get_sender()
+        sender_name = (
+            getattr(sender, "first_name", None)
+            or getattr(sender, "username", None)
+            or "User"
+        )
+        sender_id = event.sender_id or 0
+        is_bot = bool(getattr(sender, "bot", False))
+    except Exception:  # noqa: BLE001
+        sender_name, sender_id, is_bot = "User", event.sender_id or 0, False
+
+    caption = (getattr(msg, "raw_text", "") or "").strip()
+
+    size_human = (
+        f"{file_size // (1024 * 1024)} MB"
+        if file_size > 1024 * 1024
+        else f"{max(1, file_size // 1024)} KB"
+    )
+    icon = {
+        "video": "🎬", "audio": "🎵", "image": "🖼",
+        "document": "📎", "video_note": "🎬",
+    }.get(kind, "📎")
+    text_body = (
+        f"{icon} [{kind} via userbot, {size_human}]"
+        f"\nLocal path (read-only mount): {file_container}"
+    )
+    if caption:
+        text_body += f"\n\nCaption:\n{caption}"
+
+    update: dict[str, Any] = {
+        "update_id": secrets.randbelow(2**31 - 1) + 1,
+        "message": {
+            "message_id": msg.id + 1_000_000_000,
+            "from": {
+                "id": sender_id,
+                "is_bot": is_bot,
+                "first_name": sender_name,
+            },
+            "chat": {
+                "id": event.chat_id,
+                "type": "supergroup",
+                "is_forum": True,
+            },
+            "date": int(msg.date.timestamp()),
+            "text": text_body,
+        },
+    }
+    thread_id = _extract_thread_id(msg)
+    if thread_id is not None:
+        update["message"]["message_thread_id"] = thread_id
+        update["message"]["is_topic_message"] = True
+
+    try:
+        status = await _post_update(update, tenant.webhook_url)
+        logger.info(
+            "document-bridge → tenant=%s POST status=%s chat=%s msg=%s thread=%s "
+            "kind=%s size=%s path=%s",
+            tenant.name, status, event.chat_id, msg.id, thread_id,
+            kind, size_human, file_container,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("document-bridge POST failed (tenant=%s): %s", tenant.name, e)
+
+
+def register_bridge(client) -> None:
+    """Wire voice + document handlers to a connected TelegramClient.
+
+    Idempotent — call once after `await client.start()`. Loads all tenants,
+    builds the union of their supergroup chat_ids, subscribes Telethon to
+    that union, and starts the 15-min auto-discovery refresh task.
+    """
+    registry.load_all()
+    chat_ids = registry.all_chat_ids()
+
+    client.add_event_handler(
+        _handle_voice,
+        events.NewMessage(chats=chat_ids, incoming=True),
+    )
+    client.add_event_handler(
+        _handle_document,
+        events.NewMessage(chats=chat_ids, incoming=True),
+    )
+
+    # Periodic re-discovery so new supergroups get picked up automatically.
+    try:
+        start_refresh_task()
+    except RuntimeError:
+        # No running loop yet — caller is expected to schedule refresh
+        # themselves if they want it. Static subscription still works.
+        logger.warning("voice-bridge: no running event loop; skipping refresh task")
+
+    tenant_names = ", ".join(t.name for t in registry.tenants()) or "(none)"
+    logger.info(
+        "Voice + document bridge wired: tenants=[%s] chats=%d",
+        tenant_names, len(chat_ids),
+    )

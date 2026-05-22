@@ -1,0 +1,27 @@
+// File: src/channels/telegram.ts
+// Location: drop-in replacement for an existing extractReplyContext function,
+// or addition near the top of the channel adapter (before the channel-register
+// call that passes it into createChatSdkBridge).
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extractReplyContext(raw: Record<string, any>): ReplyContext | null {
+  if (!raw.reply_to_message) return null;
+  const reply = raw.reply_to_message;
+  // Bot API 7.0+: when user selected a text fragment before tapping reply,
+  // `raw.quote.text` carries that selected fragment. Pass it through.
+  const quoteText: string | null = typeof raw.quote?.text === 'string' ? raw.quote.text : null;
+  return {
+    text: reply.text || reply.caption || '',
+    sender: reply.from?.first_name || reply.from?.username || 'Unknown',
+    quote: quoteText,
+  };
+}
+
+// And in the channel-register / createChatSdkBridge config, pass it in:
+//
+// createChatSdkBridge({
+//   adapter,
+//   supportsThreads: true,
+//   extractReplyContext,        // ← this line
+//   // ... other config
+// })

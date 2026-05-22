@@ -1,0 +1,47 @@
+# Example tenant config for the telegram-scanner voice/document bridge.
+#
+# Copy this file to telegram-scanner/tenants/<your-install-name>.toml
+# (e.g. tenants/milena.toml, tenants/safiai.toml) and fill in the paths.
+# Restart the scanner with:
+#   launchctl kickstart -k gui/$(id -u)/com.nanoclaw.telegram-scanner
+#
+# A single Telethon session can host any number of tenants — each install
+# just drops a file here. See telegram-scanner/README.md for the loader
+# details (15-min auto-refresh, env-var backward compat, etc.).
+
+[install]
+# Short identifier used in log lines. Must be unique across tenants.
+name = "milena"
+
+# Absolute path to this install's central DB. Read-only — the bridge only
+# SELECTs `messaging_groups` for supergroup chat_ids.
+db_path = "/Users/milagpt/nanoclaw/milena-nanoclaw/data/v2.db"
+
+# Path to this install's `.env`. Used to look up DEEPGRAM_API_KEY when the
+# process env doesn't already have it. Optional; if absent, the bridge
+# falls back to the macOS keychain entry `nanoclaw-deepgram-api-key`.
+env_path = "/Users/milagpt/nanoclaw/milena-nanoclaw/.env"
+
+# This install's webhook. Each NanoClaw host binds a different port —
+# Mila uses 3000, Milena 3001, etc.
+webhook_url = "http://localhost:3001/webhook/telegram"
+
+# Where document attachments are downloaded on the host. The bridge
+# converts this to /workspace/global/wiki/cache/document-bridge inside the
+# agent container (you must mount it there in container-runner.ts).
+cache_dir = "/Users/milagpt/nanoclaw/milena-nanoclaw/groups/telegram_main/wiki/cache/document-bridge"
+
+# Numeric user_id of this install's bot. Used to filter the userbot's view
+# of the bot's own outbound (so we don't relay our own messages back).
+bot_user_id = 0000000000
+
+[supergroups]
+# Read db_path on startup + every 15 minutes and subscribe to every
+# `messaging_groups` row matching `platform_id LIKE 'telegram:-100%' AND is_group=1`.
+# This is the recommended setting — operators can add new supergroups
+# without touching this file or restarting the scanner.
+auto_discover = true
+
+# Optional explicit list. Union'd with auto-discover when both are set.
+# Useful for staging chats you want bridged before they exist in the DB.
+# chat_ids = [-1003111111111, -1003222222222]

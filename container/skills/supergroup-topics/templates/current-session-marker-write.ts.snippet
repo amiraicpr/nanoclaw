@@ -1,0 +1,45 @@
+// SNIPPET — patch for container/agent-runner/src/multi-session-poll-loop.ts.
+//
+// Reference: commit 7459d01 in mila-nanoclaw.
+//
+// At the top of `processSessionBatch(sessionId, …)`, immediately after the
+// `touchHeartbeat(sessionId)` call, write the atomic marker file. This is the
+// signal the MCP stdio subprocess reads on every tool call to know which
+// session it is currently servicing.
+
+// Add to imports at the top of multi-session-poll-loop.ts:
+//   import fs from 'fs';
+
+async function processSessionBatch(
+  sessionId: string,
+  config: AgentRunnerConfig,
+  // ... other args
+): Promise<boolean> {
+  touchHeartbeat(sessionId);
+
+  // Expose current session id to per-tool code (e.g. send_file's outbox
+  // path resolution). MCP tools execute synchronously inside the SDK call
+  // below, so this scoped assignment is safe — once the await completes,
+  // any subsequent tick will overwrite for its own session.
+  process.env.NANOCLAW_CURRENT_SESSION_ID = sessionId;
+
+  // The MCP server runs as a SUBPROCESS spawned once at agent-runner boot
+  // (via stdio transport) — it never sees later env mutations of the parent.
+  // To make MCP tool routing work in v3, write the active session id to a
+  // known file the MCP subprocess can re-read on each invocation. Atomic via
+  // tmp + rename so a concurrent read never sees a half-written value.
+  try {
+    const marker = '/workspace/.current-session';
+    const tmp = `${marker}.tmp`;
+    fs.writeFileSync(tmp, sessionId);
+    fs.renameSync(tmp, marker);
+  } catch (err) {
+    log(
+      `Warning: failed to write /workspace/.current-session: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+
+  // ... rest of processSessionBatch
+}

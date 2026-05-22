@@ -1,0 +1,13 @@
+{
+  "_comment": "Pass this array to your bot's start/long-poll/webhook config. The minimum required entries for two-way emoji communication are 'message_reaction' (per-user reactions) and 'message_reaction_count' (anonymous aggregated counts — optional but cheap). The other entries are the standard NanoClaw set and should already be present.",
+
+  "allowed_updates": [
+    "message",
+    "edited_message",
+    "channel_post",
+    "edited_channel_post",
+    "callback_query",
+    "message_reaction",
+    "message_reaction_count"
+  ]
+}

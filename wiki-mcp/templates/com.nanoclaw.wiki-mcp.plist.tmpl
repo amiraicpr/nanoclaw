@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nanoclaw.{{INSTALL_SLUG}}.wiki-mcp</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{BUN_BIN}}</string>
+        <string>run</string>
+        <string>{{INSTALL_ROOT}}/wiki-mcp/src/index.ts</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>{{INSTALL_ROOT}}/wiki-mcp</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{{BUN_DIR}}</string>
+        <key>HOME</key>
+        <string>{{HOME}}</string>
+        <key>WIKI_ROOT</key>
+        <string>{{WIKI_ROOT}}</string>
+        <key>PORT</key>
+        <string>{{PORT}}</string>
+        <key>HOST</key>
+        <string>{{HOST}}</string>
+        <key>WIKI_MCP_TOKEN</key>
+        <string>{{TOKEN}}</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>{{INSTALL_ROOT}}/wiki-mcp/wiki-mcp.log</string>
+    <key>StandardErrorPath</key>
+    <string>{{INSTALL_ROOT}}/wiki-mcp/wiki-mcp.error.log</string>
+</dict>
+</plist>

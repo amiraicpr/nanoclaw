@@ -1,0 +1,93 @@
+// =============================================================================
+// Inbound emoji reactions (chat-sdk-bridge.ts)
+//
+// Paste this block inside `createChatSdkBridge(...)`, in the `register()` (or
+// equivalent) function where the other chat.on*(...) handlers live —
+// immediately AFTER chat.onMessage(...) and BEFORE chat.onAction(...).
+//
+// Source: commit 259e3b9 — feat(reactions): forward inbound emoji reactions
+//                          from Chat SDK to router
+// File:   src/channels/chat-sdk-bridge.ts
+// =============================================================================
+
+// Inbound emoji reactions — user reacted (or un-reacted) to one of
+// the bot's messages. Telegram (and other platforms that surface
+// MessageReactionUpdated-style events) emit these via the Chat SDK's
+// ReactionEvent. We forward them into the same onInbound path as
+// text messages so the router decides which agent/session they
+// belong to. isMention=true because a reaction targets a specific
+// bot message — the user is directly addressing that agent's
+// output, even though there's no @mention text.
+//
+// The reaction's `messageId` is the platform id of the message the
+// user reacted to (i.e. one of Mila's outbound messages); pair it
+// with the emoji + added/removed flag in the content payload so
+// the in-container formatter can render «Шахруз reacted with 👍 to
+// your message <id>» and the agent can decide what (if anything)
+// to do about it. See container/skills/acknowledge-reactions for
+// the behavioral contract.
+chat.onReaction(async (event) => {
+  try {
+    const channelId = adapter.channelIdFromThreadId(event.thread.id);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const userAny = event.user as any;
+    const senderName = userAny?.fullName || userAny?.userName || userAny?.userId || 'Unknown';
+    const senderId = userAny?.userId ?? null;
+    // Synthetic id — Telegram reactions don't carry their own id,
+    // and platform message ids can repeat across add/remove pairs.
+    // Compose deterministically so duplicate events (rare retries)
+    // dedupe on the messages_in PRIMARY KEY.
+    const action = event.added ? 'add' : 'remove';
+    const rxId = `rx:${event.messageId}:${senderId ?? 'anon'}:${event.rawEmoji}:${action}:${Date.now()}`;
+    const inbound: InboundMessage = {
+      id: rxId,
+      kind: 'reaction',
+      content: {
+        reactedMessageId: event.messageId,
+        emoji: String(event.emoji),
+        rawEmoji: event.rawEmoji,
+        added: event.added,
+        author: { userId: senderId, fullName: senderName },
+        sender: senderName,
+        senderId,
+        // Empty text so existing extractors (categorizeMessage etc.)
+        // don't misclassify a reaction as a command.
+        text: '',
+      },
+      timestamp: new Date().toISOString(),
+      // Treat reaction-on-our-message as a direct address: it bypasses
+      // pattern-matching wirings the same way a DM or @mention does,
+      // so an agent on engage_mode='mention' / 'mention-sticky' wakes
+      // up and gets a chance to read the reaction.
+      isMention: true,
+    };
+    await setupConfig.onInbound(channelId, event.thread.id, inbound);
+  } catch (err) {
+    log.error('Failed to forward reaction inbound', { err });
+  }
+});
+
+// =============================================================================
+// You also need to widen the InboundMessage / InboundEvent types in
+// src/channels/adapter.ts:
+//
+//   export interface InboundEvent {
+//     ...
+//     message: {
+//       id: string;
+//-      kind: 'chat' | 'chat-sdk';
+//+      kind: 'chat' | 'chat-sdk' | 'reaction';
+//       ...
+//     };
+//   }
+//
+//   export interface InboundMessage {
+//     id: string;
+//-    kind: 'chat' | 'chat-sdk';
+//+    kind: 'chat' | 'chat-sdk' | 'reaction';
+//     ...
+//   }
+//
+// If your fork has additional kinds (e.g. 'webhook' | 'a2a' | 'system'),
+// just include 'reaction' in the union — order does not matter.
+// =============================================================================

@@ -1,0 +1,63 @@
+// SNIPPET — patch for src/container-runner-v3.ts (v3 spawn path).
+//
+// Reference: commit 42336ac in mila-nanoclaw.
+//
+// Inside `spawnGroupContainer(agentGroup)`, BEFORE the container is spawned,
+// iterate every active session of the group and write its routing row.
+// `writeDestinations` is optional — only call it if your install has the
+// `agent_destinations` table.
+
+// Add to the imports at the top of container-runner-v3.ts:
+//   import { getDb, hasTable } from './db/connection.js';
+//   import { getSessionsByAgentGroup } from './db/sessions.js';
+//   import { writeSessionRouting } from './session-manager.js';
+
+async function spawnGroupContainer(agentGroup: AgentGroup): Promise<void> {
+  // Populate per-session routing + destinations BEFORE the container boots.
+  // v2 does this once per session in container-runner.ts; v3 must do it for
+  // every session of the group because all of them share one container, and
+  // each session's inbound.db carries its own (channel_type, platform_id,
+  // thread_id) that the agent-runner needs to identify the topic/chat it's
+  // responding in. Both writers are idempotent.
+  try {
+    const sessions = getSessionsByAgentGroup(agentGroup.id).filter((s) => s.status === 'active');
+    const hasDestinations = hasTable(getDb(), 'agent_destinations');
+    const { writeDestinations } = hasDestinations
+      ? await import('./destination-projection.js')
+      : { writeDestinations: undefined };
+    for (const session of sessions) {
+      try {
+        writeSessionRouting(agentGroup.id, session.id);
+        if (writeDestinations) writeDestinations(agentGroup.id, session.id);
+      } catch (err) {
+        log.warn('Failed to populate routing/destinations for session', {
+          agentGroupId: agentGroup.id,
+          sessionId: session.id,
+          err,
+        });
+      }
+    }
+  } catch (err) {
+    log.warn('Failed to enumerate sessions for routing population', {
+      agentGroupId: agentGroup.id,
+      err,
+    });
+  }
+
+  // ... rest of spawnGroupContainer (build args, run container, ...)
+}
+
+// ----------------------------------------------------------------------
+// Companion patch for src/session-manager.ts (commit b2e4e5a).
+//
+// In `resolveSession`, right after `initSessionFolder(...)` and the
+// `log.info('Session created', ...)` line, add:
+
+// try {
+//   writeSessionRouting(agentGroupId, id);
+// } catch (err) {
+//   log.warn('Initial writeSessionRouting failed at session creation', { id, err });
+// }
+//
+// This ensures a session born while the v3 container is already running has
+// a routing row from t=0, not only from the next spawn.
