@@ -2,8 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { MessageInRow } from './db/messages-in.js';
 
-const DEEPGRAM_URL =
-  'https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&paragraphs=true';
+// Groq Whisper transcription. The OneCLI gateway injects the Authorization
+// header for api.groq.com — no key is read or stored here. Language is
+// auto-detected per clip (whisper-large-v3 handles Uzbek and Russian well),
+// so a mixed ru/uz/en voice stream transcribes correctly without a forced lang.
+const GROQ_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
+const GROQ_MODEL = 'whisper-large-v3';
 const FETCH_TIMEOUT_MS = 30_000;
 
 interface AttachmentLike {
@@ -47,16 +51,26 @@ async function transcribeOne(att: AttachmentLike): Promise<string | null> {
     return null;
   }
   const contentType = att.mimeType || 'audio/ogg';
+  const filename = att.name || 'audio.ogg';
+
+  // Groq's transcription endpoint is OpenAI-compatible: multipart/form-data
+  // with the audio file plus model/language fields. Do NOT set Content-Type
+  // manually — fetch derives the multipart boundary from the FormData body.
+  const form = new FormData();
+  form.append('file', new Blob([audio], { type: contentType }), filename);
+  form.append('model', GROQ_MODEL);
+  // No 'language' field → whisper-large-v3 auto-detects (ru / uz / en / …).
+  form.append('response_format', 'json');
+  form.append('temperature', '0');
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   let res: Response;
   try {
-    res = await fetch(DEEPGRAM_URL, {
+    res = await fetch(GROQ_URL, {
       method: 'POST',
-      headers: { 'Content-Type': contentType },
-      body: audio,
+      body: form,
       signal: controller.signal,
     });
   } catch (err) {
@@ -68,16 +82,14 @@ async function transcribeOne(att: AttachmentLike): Promise<string | null> {
 
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
-    log(`Deepgram ${res.status}: ${txt.slice(0, 200)}`);
+    log(`Groq ${res.status}: ${txt.slice(0, 200)}`);
     return null;
   }
 
-  const json = (await res.json().catch(() => null)) as
-    | { results?: { channels?: Array<{ alternatives?: Array<{ transcript?: string }> }> } }
-    | null;
-  const transcript = (json?.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim();
+  const json = (await res.json().catch(() => null)) as { text?: string } | null;
+  const transcript = (json?.text ?? '').trim();
   if (!transcript) {
-    log('Deepgram returned empty transcript (silent or unintelligible audio?)');
+    log('Groq returned empty transcript (silent or unintelligible audio?)');
     return null;
   }
   return transcript;
