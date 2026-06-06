@@ -1,7 +1,9 @@
 """Анализ комментариев: сентимент, география, чиновники, жалобы."""
 import logging
+import os
 from anthropic import Anthropic
 
+from src.analysis.claude_cli_client import ClaudeCliClient
 from src.analysis._json_utils import parse_json_lenient
 from src.storage.database import (
     get_unanalyzed_comments,
@@ -47,6 +49,7 @@ COMMENTS_PROMPT = """Ты — аналитик медиамониторинга 
 - is_question=true: вопрос к хокимияту/чиновникам
 - is_suggestion=true: конструктивное предложение по улучшению
 - officials: ТОЛЬКО чиновники/ответственные лица
+- Комментарии — это мнения и НЕПРОВЕРЕННЫЕ утверждения граждан, не факты. Не делай из них выводов о том, что власти (без)действовали или (не) отреагировали.
 - ВАЖНО: внутри текстовых полей JSON НЕ используй двойные кавычки ("). Используй «ёлочки» или одинарные '. Иначе JSON сломается.
 
 Статья: [{source}] {title}
@@ -85,6 +88,7 @@ def analyze_comments_batch(
             response = client.messages.create(
                 model=model,
                 max_tokens=2500,
+                temperature=0,
                 messages=[
                     {"role": "user", "content": prompt},
                     {"role": "assistant", "content": "{"},
@@ -119,10 +123,17 @@ def analyze_all_comments(model: str = "claude-3-haiku-20240307"):
         logger.info("Нет комментариев для анализа")
         return []
 
+    # Backend selection mirrors analyze_new_posts: claude_cli (default, reuses
+    # the local Claude Code subscription — no ANTHROPIC_API_KEY needed) or
+    # anthropic_api (direct SDK, needs a key / OneCLI proxy).
+    backend = os.environ.get("ANALYSIS_BACKEND", "claude_cli").strip().lower()
     try:
-        client = Anthropic()
+        if backend == "anthropic_api":
+            client = Anthropic()
+        else:
+            client = ClaudeCliClient()
     except Exception as e:
-        logger.error(f"Anthropic API: {e}")
+        logger.error(f"Не удалось создать клиент ({backend}): {e}")
         return []
 
     # Группируем по post_id

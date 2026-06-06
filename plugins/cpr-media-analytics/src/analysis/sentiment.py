@@ -1,8 +1,11 @@
 """Анализ публикаций: сентимент, география, чиновники, классификация."""
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from anthropic import Anthropic
 
 from src.analysis._json_utils import parse_json_lenient
+from src.analysis.claude_cli_client import ClaudeCliClient
 from src.storage.database import get_unanalyzed_posts, update_analysis
 
 logger = logging.getLogger(__name__)
@@ -41,6 +44,12 @@ ANALYSIS_PROMPT = """Ты — аналитик медиамониторинга 
     "draft_response": "<черновик ответа от лица хокимията, 1-2 предложения на русском>"
   }}
 }}
+
+⚠️ ГРУНТИНГ И ТОЧНОСТЬ (КРИТИЧНО — соблюдай строго):
+- Текст публикации — это УТВЕРЖДЕНИЕ ИСТОЧНИКА, а не установленный факт. Ты извлекаешь метаданные о том, ЧТО НАПИСАНО, и не выдаёшь это за правду.
+- В summary и title_ru описывай то, что СООБЩАЕТ/УТВЕРЖДАЕТ источник. Для обвинений, слухов и непроверённого используй «по сообщению», «утверждается», «жалуются», а не как свершившийся факт.
+- НИКОГДА не делай вывод о том, отреагировали власти или нет, действовали или бездействовали. Отсутствие информации ≠ бездействие. Если сам пост рассуждает о (без)действии чиновников — это мнение автора, а не факт.
+- Не добавляй факты, цифры, имена или события, которых нет в тексте. Никаких домыслов.
 
 Типы проблем (issue_type):
 - corruption — коррупция, взятки, злоупотребление
@@ -115,7 +124,7 @@ pr_recommendation.draft_response — готовый черновик 1-2 пре�
 {content}"""
 
 
-def analyze_post(post: dict, client: Anthropic, model: str) -> dict | None:
+def analyze_post(post: dict, client, model: str) -> dict | None:
     title = post.get("title", "")
     content = post.get("content", "")
     if not title and not content:
@@ -135,6 +144,7 @@ def analyze_post(post: dict, client: Anthropic, model: str) -> dict | None:
             response = client.messages.create(
                 model=model,
                 max_tokens=1500,
+                temperature=0,
                 messages=[
                     {"role": "user", "content": prompt},
                     {"role": "assistant", "content": "{"},
@@ -164,40 +174,75 @@ def analyze_post(post: dict, client: Anthropic, model: str) -> dict | None:
 def analyze_new_posts(model: str = "claude-haiku-4-5"):
     """Анализирует все посты без метаданных.
 
-    Authenticates via OneCLI proxy: `auth_token="placeholder"` makes the
-    Anthropic SDK send `Authorization: Bearer …`, which is the header
-    OneCLI's anthropic-typed secret injects with the real OAuth token. The
-    legacy x-api-key path does not work because the secret in vault is an
-    OAuth token, not an API key.
+    Backend selected by `ANALYSIS_BACKEND` env var:
+      - `claude_cli` (default) — shells out to `claude -p`, reusing the
+        Mac's Claude Code subscription. No API key required. Subject to
+        the subscription's 5-hour rate limits.
+      - `anthropic_api` — direct Anthropic SDK. Requires a working
+        ANTHROPIC_API_KEY (or OneCLI proxy with a populated vault entry).
     """
     posts = get_unanalyzed_posts()
     if not posts:
         logger.info("Нет постов для анализа")
         return []
 
+    # Cap per-run batch — a 4-hour cron must not consume an entire 5-hour
+    # subscription window or block the next tick. Backlog drains naturally
+    # across multiple runs. Set to 0 (or unset and bigger than backlog) to
+    # disable the cap.
+    max_per_run = int(os.environ.get("ANALYSIS_MAX_PER_RUN", "0"))
+    if max_per_run > 0 and len(posts) > max_per_run:
+        logger.info(
+            f"Backlog {len(posts)} > ANALYSIS_MAX_PER_RUN={max_per_run}; "
+            f"processing oldest {max_per_run} this run"
+        )
+        # `get_unanalyzed_posts()` returns oldest-first (insertion order);
+        # keep that to drain the queue head, not the tail.
+        posts = posts[:max_per_run]
+
+    backend = os.environ.get("ANALYSIS_BACKEND", "claude_cli").strip().lower()
+    # Concurrency depends on the backend: `claude -p` spawns one subprocess
+    # per call so 4 parallel calls are comfortable; the direct SDK can go
+    # higher but we keep both modest to stay below Anthropic's tier limits.
+    default_concurrency = "4" if backend == "claude_cli" else "8"
+    workers = int(os.environ.get("ANALYSIS_CONCURRENCY", default_concurrency))
     try:
-        client = Anthropic(auth_token="placeholder")
+        if backend == "anthropic_api":
+            client = Anthropic(auth_token="placeholder")
+        else:
+            client = ClaudeCliClient()
     except Exception as e:
-        logger.error(f"Не удалось создать клиент Anthropic: {e}")
+        logger.error(f"Не удалось создать клиент ({backend}): {e}")
         return []
 
-    logger.info(f"Анализ {len(posts)} постов моделью {model}")
+    logger.info(
+        f"Анализ {len(posts)} постов моделью {model} "
+        f"(backend={backend}, workers={workers})"
+    )
+
     results = []
 
-    for post in posts:
-        result = analyze_post(post, client, model)
-        if result:
-            score = result.get("score") or 0  # null/missing → 0; protects `score < -0.3`
+    def _process(post: dict) -> tuple[dict, dict | None]:
+        try:
+            return post, analyze_post(post, client, model)
+        except Exception as e:
+            logger.error(f"Поток упал для поста {post.get('id')}: {e}")
+            return post, None
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(_process, p) for p in posts]
+        for fut in as_completed(futures):
+            post, result = fut.result()
+            if not result:
+                continue
+            score = result.get("score") or 0
             label = result.get("label", "neutral")
             result["is_negative"] = score < -0.3 or label == "negative"
 
             update_analysis(post["id"], result)
-
-            # Обогащаем пост для возврата
             post.update(result)
             results.append(post)
 
-            # Лог
             flags = []
             if result.get("hokimiyat_related"):
                 flags.append("ХОК")
@@ -211,7 +256,7 @@ def analyze_new_posts(model: str = "claude-haiku-4-5"):
 
             flag_str = f" [{' | '.join(flags)}]" if flags else ""
             logger.info(
-                f"  [{label}:{score:+.1f}]{flag_str} {post.get('title', '')[:50]}"
+                f"  [{label}:{score:+.1f}]{flag_str} {(post.get('title') or '')[:50]}"
             )
 
     logger.info(f"Проанализировано: {len(results)} из {len(posts)}")

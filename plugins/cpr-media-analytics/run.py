@@ -301,9 +301,10 @@ def main():
         "stats": cmd_stats,
         "posts": cmd_posts,
         "reporter-setup": cmd_reporter_setup,
-        # Deprecated — analysis & posting moved to AmirAI:
+        # Data-layer analysis runs in this Python pipeline (cron); reporting
+        # (monitor/report/focus) is handled by AmirAI reading the DB.
         "analyze": cmd_analyze,
-        "analyze-comments": cmd_deprecated,
+        "analyze-comments": cmd_analyze_comments,
         "monitor": cmd_deprecated,
         "update": cmd_deprecated,
         "focus": cmd_deprecated,
