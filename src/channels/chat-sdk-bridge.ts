@@ -72,6 +72,20 @@ export interface ChatSdkBridgeConfig {
    * and reactions still target the head of the reply.
    */
   maxTextLength?: number;
+  /**
+   * Override the message shape the bridge hands to `adapter.postMessage`.
+   *
+   * Default ('markdown') passes `{ markdown: text }` — chat-adapter then runs
+   * a CommonMark roundtrip and sends with `parse_mode=Markdown` (v1).
+   *
+   * 'rawWithParseMode' passes `{ raw: text, parseMode }` instead — the
+   * adapter ships `text` verbatim and uses the named parse_mode (typically
+   * 'MarkdownV2' or 'HTML'). The `transformOutboundText` hook is responsible
+   * for producing valid syntax for that mode. Requires a chat-adapter patch
+   * that honors a `parseMode` field on the message (see
+   * patches/@chat-adapter__telegram@4.26.0.patch).
+   */
+  outboundFormat?: { mode: 'markdown' } | { mode: 'rawWithParseMode'; parseMode: 'MarkdownV2' | 'HTML' };
 }
 
 /**
@@ -100,6 +114,17 @@ export function splitForLimit(text: string, limit: number): string[] {
 export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter {
   const { adapter } = config;
   const transformText = (t: string): string => (config.transformOutboundText ? config.transformOutboundText(t) : t);
+  const outboundFormat = config.outboundFormat ?? { mode: 'markdown' as const };
+  const buildOutboundMessage = (
+    chunk: string,
+    fileUploads?: { data: Buffer; filename: string }[],
+  ): Record<string, unknown> => {
+    const base =
+      outboundFormat.mode === 'rawWithParseMode'
+        ? { raw: chunk, parseMode: outboundFormat.parseMode }
+        : { markdown: chunk };
+    return fileUploads && fileUploads.length > 0 ? { ...base, files: fileUploads } : base;
+  };
   let chat: Chat;
   let state: SqliteStateAdapter;
   let setupConfig: ChannelSetup;
@@ -379,11 +404,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         let firstId: string | undefined;
         for (let i = 0; i < chunks.length; i++) {
           const chunk = chunks[i];
-          const attachFiles = i === 0 && fileUploads && fileUploads.length > 0;
-          const result = await adapter.postMessage(
-            tid,
-            attachFiles ? { markdown: chunk, files: fileUploads } : { markdown: chunk },
-          );
+          const attachFiles = i === 0 ? fileUploads : undefined;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const result = await adapter.postMessage(tid, buildOutboundMessage(chunk, attachFiles) as any);
           if (i === 0) firstId = result?.id;
         }
         return firstId;
@@ -393,7 +416,8 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           data: f.data,
           filename: f.filename,
         }));
-        const result = await adapter.postMessage(tid, { markdown: '', files: fileUploads });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const result = await adapter.postMessage(tid, buildOutboundMessage('', fileUploads) as any);
         return result?.id;
       }
     },

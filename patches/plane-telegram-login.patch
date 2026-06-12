@@ -1,0 +1,433 @@
+diff --git a/apps/api/plane/authentication/provider/oauth/telegram.py b/apps/api/plane/authentication/provider/oauth/telegram.py
+new file mode 100644
+index 0000000..fdbee3b
+--- /dev/null
++++ b/apps/api/plane/authentication/provider/oauth/telegram.py
+@@ -0,0 +1,173 @@
++# Copyright (c) 2026-present CPR Media Lab.
++# SPDX-License-Identifier: AGPL-3.0-only
++#
++# Telegram Login Widget provider for Plane.
++#
++# Unlike the other providers in this package, Telegram does NOT use OAuth2.
++# It uses an HMAC-signed redirect: the user clicks the official Telegram
++# widget, confirms inside their Telegram app, and the browser hits
++# /auth/telegram/callback/ with a payload like:
++#
++#   id=123456789
++#   first_name=Shakhruz
++#   username=shakhruz_ashirov
++#   photo_url=https://t.me/i/userpic/...
++#   auth_date=1716471234
++#   hash=<sha256 hmac>
++#
++# The hash is HMAC-SHA256 over a sorted "key=value\n..." data string,
++# using SHA256(bot_token) as the secret. We verify the hash, check the
++# auth_date freshness (≤ 24h per Telegram docs), and then hand the user
++# off to Plane's standard complete_login_or_signup flow with a synthetic
++# email (tg-{id}@cprmedia.local).
++#
++# In invite-only mode (ENABLE_TELEGRAM_AUTO_SIGNUP=0, the default), if no
++# Plane User with this telegram_id is found we raise SIGNUP_DISABLED so
++# the existing flow surfaces an "ask admin for invite" screen.
++
++import hashlib
++import hmac
++import os
++import time
++import uuid
++
++from plane.authentication.adapter.base import Adapter
++from plane.authentication.adapter.error import (
++    AUTHENTICATION_ERROR_CODES,
++    AuthenticationException,
++)
++from plane.db.models import Account, User
++from plane.license.utils.instance_value import get_configuration_value
++
++
++# Maximum age (seconds) of the Telegram auth_date we accept. Telegram
++# docs say <=86400; we keep it conservative.
++TELEGRAM_AUTH_MAX_AGE_SECONDS = 86400
++
++
++class TelegramOAuthProvider(Adapter):
++    provider = "telegram"
++
++    def __init__(self, request, auth_data, callback=None):
++        super().__init__(request=request, provider=self.provider, callback=callback)
++
++        (bot_token,) = get_configuration_value([
++            {
++                "key": "TELEGRAM_LOGIN_BOT_TOKEN",
++                "default": os.environ.get("TELEGRAM_LOGIN_BOT_TOKEN"),
++            }
++        ])
++        if not bot_token:
++            raise AuthenticationException(
++                error_code=AUTHENTICATION_ERROR_CODES.get(
++                    "TELEGRAM_NOT_CONFIGURED", AUTHENTICATION_ERROR_CODES["OAUTH_NOT_CONFIGURED"]
++                ),
++                error_message="TELEGRAM_NOT_CONFIGURED",
++            )
++        self.bot_token = bot_token
++        self.auth_data = auth_data or {}
++
++    def authenticate(self):
++        self._verify_signature()
++        self._verify_freshness()
++        self.set_user_data(self._build_user_data())
++        # Set a sentinel token_data so the base complete_login_or_signup
++        # invokes our create_update_account hook. Telegram has no real
++        # OAuth tokens to store; the dict carries the verified telegram id
++        # for audit. Must be truthy — base.py guards on `if self.token_data`.
++        self.token_data = {"telegram_id": self.user_data["user"]["provider_id"]}
++        return self.complete_login_or_signup()
++
++    def _verify_signature(self):
++        received_hash = self.auth_data.get("hash")
++        if not received_hash:
++            raise AuthenticationException(
++                error_code=AUTHENTICATION_ERROR_CODES["TELEGRAM_OAUTH_PROVIDER_ERROR"],
++                error_message="TELEGRAM_OAUTH_PROVIDER_ERROR",
++            )
++
++        # Build the data-check string per Telegram docs:
++        #   sort keys alphabetically, join as "key=value\n..."
++        # Exclude "hash" itself.
++        pairs = sorted(
++            (k, v) for k, v in self.auth_data.items() if k != "hash" and v is not None and v != ""
++        )
++        data_check_string = "\n".join(f"{k}={v}" for k, v in pairs)
++
++        secret_key = hashlib.sha256(self.bot_token.encode("utf-8")).digest()
++        computed = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
++
++        if not hmac.compare_digest(computed, received_hash):
++            self.logger.warning("Telegram login: bad HMAC")
++            raise AuthenticationException(
++                error_code=AUTHENTICATION_ERROR_CODES["TELEGRAM_OAUTH_PROVIDER_ERROR"],
++                error_message="TELEGRAM_OAUTH_PROVIDER_ERROR",
++            )
++
++    def _verify_freshness(self):
++        try:
++            auth_date = int(self.auth_data.get("auth_date", 0))
++        except (TypeError, ValueError):
++            auth_date = 0
++        if auth_date <= 0 or time.time() - auth_date > TELEGRAM_AUTH_MAX_AGE_SECONDS:
++            self.logger.warning("Telegram login: stale auth_date")
++            raise AuthenticationException(
++                error_code=AUTHENTICATION_ERROR_CODES["TELEGRAM_OAUTH_PROVIDER_ERROR"],
++                error_message="TELEGRAM_OAUTH_PROVIDER_ERROR",
++            )
++
++    def _build_user_data(self):
++        telegram_id = str(self.auth_data.get("id", "")).strip()
++        if not telegram_id:
++            raise AuthenticationException(
++                error_code=AUTHENTICATION_ERROR_CODES["TELEGRAM_OAUTH_PROVIDER_ERROR"],
++                error_message="TELEGRAM_OAUTH_PROVIDER_ERROR",
++            )
++
++        first_name = self.auth_data.get("first_name", "") or ""
++        last_name = self.auth_data.get("last_name", "") or ""
++        username = self.auth_data.get("username", "") or ""
++        photo_url = self.auth_data.get("photo_url", "") or ""
++
++        # Synthetic email per user choice — never sent anywhere. If an
++        # operator later wants real notifications, they can update via
++        # the Plane profile UI.
++        email = f"tg-{telegram_id}@cprmedia.local"
++
++        return {
++            "email": email,
++            "user": {
++                "provider_id": telegram_id,
++                "email": email,
++                "first_name": first_name,
++                "last_name": last_name,
++                "username": username,
++                "avatar": photo_url,
++                "is_password_autoset": True,
++            },
++        }
++
++    # When complete_login_or_signup decides this is a brand new user, it
++    # calls __check_signup(email) which enforces ENABLE_SIGNUP=1 OR a
++    # pending WorkspaceMemberInvite for that email. For invite-only
++    # Telegram auth we leverage that: an admin must pre-create a
++    # WorkspaceMemberInvite with email = tg-{id}@cprmedia.local before
++    # the first login, OR we override by checking a tg-specific allowlist.
++    # For now we use the existing __check_signup behaviour unchanged —
++    # admins create invites via the Plane UI as usual.
++
++    def create_update_account(self, user):
++        # Telegram has no OAuth tokens to store, but we still want a row
++        # in the Account table linking provider+provider_account_id to
++        # the user so future logins are O(1) and an admin can see "this
++        # user logged in via Telegram" in the DB.
++        Account.objects.update_or_create(
++            user=user,
++            provider=self.provider,
++            provider_account_id=self.user_data["user"]["provider_id"],
++            defaults={
++                "access_token": "",
++                "refresh_token": "",
++                "id_token": "",
++            },
++        )
+diff --git a/apps/api/plane/authentication/views/app/telegram.py b/apps/api/plane/authentication/views/app/telegram.py
+new file mode 100644
+index 0000000..37b7d17
+--- /dev/null
++++ b/apps/api/plane/authentication/views/app/telegram.py
+@@ -0,0 +1,107 @@
++# Copyright (c) 2026-present CPR Media Lab.
++# SPDX-License-Identifier: AGPL-3.0-only
++#
++# Django views for the Telegram Login Widget flow.
++#
++# Two endpoints:
++#
++#   GET /auth/telegram/          — saves host + next_path on the session
++#                                  and redirects back to the frontend's
++#                                  /login screen so the official Telegram
++#                                  widget there can render. There is no
++#                                  server-side "auth URL" to redirect to
++#                                  like with OAuth2 — the widget handles
++#                                  the redirection to telegram.org itself.
++#
++#   GET /auth/telegram/callback/ — the Telegram widget posts the signed
++#                                  payload here as querystring parameters
++#                                  (its redirect_url callback). We verify
++#                                  the HMAC, complete login/signup, and
++#                                  log the user in.
++
++from django.http import HttpResponseRedirect
++from django.views import View
++
++from plane.authentication.adapter.error import (
++    AUTHENTICATION_ERROR_CODES,
++    AuthenticationException,
++)
++from plane.authentication.provider.oauth.telegram import TelegramOAuthProvider
++from plane.authentication.utils.host import base_host
++from plane.authentication.utils.login import user_login
++from plane.authentication.utils.redirection_path import get_redirection_path
++from plane.authentication.utils.user_auth_workflow import post_user_auth_workflow
++from plane.license.models import Instance
++from plane.utils.path_validator import get_safe_redirect_url
++
++
++class TelegramOauthInitiateEndpoint(View):
++    """
++    Stub initiate endpoint. The Telegram widget is rendered client-side
++    on /login and handles the redirect to Telegram itself. We expose this
++    so the frontend can call /auth/telegram/ uniformly with the other
++    providers (and so the host/next_path session bits get set).
++    """
++
++    def get(self, request):
++        request.session["host"] = base_host(request=request, is_app=True)
++        next_path = request.GET.get("next_path")
++        if next_path:
++            request.session["next_path"] = str(next_path)
++
++        instance = Instance.objects.first()
++        if instance is None or not instance.is_setup_done:
++            exc = AuthenticationException(
++                error_code=AUTHENTICATION_ERROR_CODES["INSTANCE_NOT_CONFIGURED"],
++                error_message="INSTANCE_NOT_CONFIGURED",
++            )
++            params = exc.get_error_dict()
++            url = get_safe_redirect_url(
++                base_url=base_host(request=request, is_app=True), next_path=next_path, params=params
++            )
++            return HttpResponseRedirect(url)
++
++        # Frontend's login page renders the actual Telegram widget; we
++        # just bounce back so it does.
++        url = get_safe_redirect_url(
++            base_url=base_host(request=request, is_app=True), next_path=next_path or "", params={}
++        )
++        return HttpResponseRedirect(url)
++
++
++class TelegramCallbackEndpoint(View):
++    def get(self, request):
++        next_path = request.session.get("next_path")
++
++        # Telegram widget delivers the signed payload as querystring
++        # parameters on the redirect URL. Pull them all out (except
++        # framework-internal keys) and hand to the provider.
++        reserved = {"next_path"}
++        auth_data = {k: v for k, v in request.GET.items() if k not in reserved}
++
++        try:
++            provider = TelegramOAuthProvider(
++                request=request, auth_data=auth_data, callback=post_user_auth_workflow
++            )
++            user = provider.authenticate()
++            user_login(request=request, user=user, is_app=True)
++            # Where to land after login. Plane's get_safe_redirect_url emits
++            # `/?next_path=X` and relies on the React app to navigate. That
++            # round-trip lands us briefly on the login screen, which feels
++            # like "I got bounced out." For the Telegram flow we know which
++            # workspace the user belongs to, so we redirect directly to it
++            # (or to onboarding if get_redirection_path returns that).
++            base = base_host(request=request, is_app=True).rstrip("/")
++            raw_path = next_path if next_path else get_redirection_path(user=user)
++            if raw_path and not raw_path.startswith("/"):
++                raw_path = f"/{raw_path}"
++            target = raw_path or "/"
++            if not target.endswith("/"):
++                target = f"{target}/"
++            return HttpResponseRedirect(f"{base}{target}")
++        except AuthenticationException as e:
++            params = e.get_error_dict()
++            url = get_safe_redirect_url(
++                base_url=base_host(request=request, is_app=True), next_path=next_path, params=params
++            )
++            return HttpResponseRedirect(url)
+diff --git a/apps/api/plane/authentication/views/app/telegram_login_page.py b/apps/api/plane/authentication/views/app/telegram_login_page.py
+new file mode 100644
+index 0000000..1c1045a
+--- /dev/null
++++ b/apps/api/plane/authentication/views/app/telegram_login_page.py
+@@ -0,0 +1,80 @@
++# Copyright (c) 2026-present CPR Media Lab.
++# SPDX-License-Identifier: AGPL-3.0-only
++#
++# Minimal HTML landing page that renders the official Telegram Login
++# Widget. The widget script is hosted on telegram.org; when the user
++# clicks the rendered button the widget opens Telegram (or a popup on
++# desktop), and after the user confirms inside Telegram the browser is
++# redirected to data-auth-url (= our /auth/telegram/callback/) with the
++# signed payload as querystring params.
++#
++# This is the fastest way to ship a working "Login with Telegram" UX
++# without rebuilding the plane-frontend Next.js bundle. A proper React
++# button on the standard sign-in screen will replace this in Phase B.2.
++
++import os
++
++from django.http import HttpResponse
++from django.views import View
++from django.utils.html import escape
++
++
++PAGE_TEMPLATE = """<!doctype html>
++<html lang="en">
++<head>
++  <meta charset="utf-8">
++  <title>Sign in with Telegram — Plane</title>
++  <meta name="viewport" content="width=device-width,initial-scale=1">
++  <style>
++    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
++           background: #f8fafc; color: #0f172a;
++           display: flex; flex-direction: column; align-items: center; justify-content: center;
++           min-height: 100vh; margin: 0; }
++    h1 { font-weight: 600; font-size: 1.5rem; margin: 0 0 0.5rem; }
++    p { color: #64748b; margin: 0 0 2rem; max-width: 28rem; text-align: center; }
++    .widget { margin-bottom: 2rem; }
++    .fallback { font-size: 0.875rem; color: #94a3b8; }
++    .fallback a { color: #2563eb; text-decoration: none; }
++  </style>
++</head>
++<body>
++  <h1>Sign in to Plane</h1>
++  <p>Use your Telegram account &mdash; one tap, no password.</p>
++
++  <div class="widget">
++    <script async
++      src="https://telegram.org/js/telegram-widget.js?22"
++      data-telegram-login="__BOT_USERNAME__"
++      data-size="large"
++      data-radius="8"
++      data-auth-url="__CALLBACK_URL__"
++      data-request-access="write"></script>
++  </div>
++
++  <div class="fallback">
++    Prefer email instead? <a href="/">Use the regular sign&#8209;in page</a>
++  </div>
++</body>
++</html>
++"""
++
++
++class TelegramLoginPageView(View):
++    """Render the Telegram Login Widget so users can sign in without email."""
++
++    def get(self, request):
++        bot_username = os.environ.get("TELEGRAM_LOGIN_BOT_USERNAME", "").strip()
++        if not bot_username:
++            return HttpResponse(
++                "Telegram login is not configured (TELEGRAM_LOGIN_BOT_USERNAME missing).",
++                status=503,
++                content_type="text/plain; charset=utf-8",
++            )
++
++        scheme = "https" if request.is_secure() else "http"
++        callback_url = f"{scheme}://{request.get_host()}/auth/telegram/callback/"
++
++        html = PAGE_TEMPLATE \
++            .replace("__BOT_USERNAME__", escape(bot_username)) \
++            .replace("__CALLBACK_URL__", escape(callback_url))
++        return HttpResponse(html, content_type="text/html; charset=utf-8")
+diff --git a/apps/api/plane/authentication/adapter/error.py b/apps/api/plane/authentication/adapter/error.py
+index f91565d..4b7eead 100644
+--- a/apps/api/plane/authentication/adapter/error.py
++++ b/apps/api/plane/authentication/adapter/error.py
+@@ -44,10 +44,12 @@ AUTHENTICATION_ERROR_CODES = {
+     "GITHUB_USER_NOT_IN_ORG": 5122,
+     "GITLAB_NOT_CONFIGURED": 5111,
+     "GITEA_NOT_CONFIGURED": 5112,
++    "TELEGRAM_NOT_CONFIGURED": 5113,
+     "GOOGLE_OAUTH_PROVIDER_ERROR": 5115,
+     "GITHUB_OAUTH_PROVIDER_ERROR": 5120,
+     "GITLAB_OAUTH_PROVIDER_ERROR": 5121,
+     "GITEA_OAUTH_PROVIDER_ERROR": 5123,
++    "TELEGRAM_OAUTH_PROVIDER_ERROR": 5124,
+     # Reset Password
+     "INVALID_PASSWORD_TOKEN": 5125,
+     "EXPIRED_PASSWORD_TOKEN": 5130,
+diff --git a/apps/api/plane/authentication/urls.py b/apps/api/plane/authentication/urls.py
+index 4bec07d..4938325 100644
+--- a/apps/api/plane/authentication/urls.py
++++ b/apps/api/plane/authentication/urls.py
+@@ -18,6 +18,9 @@ from .views import (
+     GitHubOauthInitiateEndpoint,
+     GoogleCallbackEndpoint,
+     GoogleOauthInitiateEndpoint,
++    TelegramCallbackEndpoint,
++    TelegramOauthInitiateEndpoint,
++    TelegramLoginPageEndpoint,
+     MagicGenerateEndpoint,
+     MagicSignInEndpoint,
+     MagicSignUpEndpoint,
+@@ -79,6 +82,10 @@ urlpatterns = [
+     ## Google Oauth
+     path("google/", GoogleOauthInitiateEndpoint.as_view(), name="google-initiate"),
+     path("google/callback/", GoogleCallbackEndpoint.as_view(), name="google-callback"),
++    ## Telegram Login (CPR custom — HMAC-flow, not OAuth2)
++    path("telegram/", TelegramOauthInitiateEndpoint.as_view(), name="telegram-initiate"),
++    path("telegram/callback/", TelegramCallbackEndpoint.as_view(), name="telegram-callback"),
++    path("telegram/login/", TelegramLoginPageEndpoint.as_view(), name="telegram-login-page"),
+     path(
+         "spaces/google/",
+         GoogleOauthInitiateSpaceEndpoint.as_view(),
+diff --git a/apps/api/plane/authentication/views/__init__.py b/apps/api/plane/authentication/views/__init__.py
+index a9c816a..3f45a29 100644
+--- a/apps/api/plane/authentication/views/__init__.py
++++ b/apps/api/plane/authentication/views/__init__.py
+@@ -11,6 +11,8 @@ from .app.github import GitHubCallbackEndpoint, GitHubOauthInitiateEndpoint
+ from .app.gitlab import GitLabCallbackEndpoint, GitLabOauthInitiateEndpoint
+ from .app.gitea import GiteaCallbackEndpoint, GiteaOauthInitiateEndpoint
+ from .app.google import GoogleCallbackEndpoint, GoogleOauthInitiateEndpoint
++from .app.telegram import TelegramCallbackEndpoint, TelegramOauthInitiateEndpoint
++from .app.telegram_login_page import TelegramLoginPageView as TelegramLoginPageEndpoint
+ from .app.magic import MagicGenerateEndpoint, MagicSignInEndpoint, MagicSignUpEndpoint
+ 
+ from .app.signout import SignOutAuthEndpoint

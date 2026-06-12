@@ -1,0 +1,87 @@
+{
+  "_comment": "Chat moderator daemon configuration. Copy to config.<install>.json, edit, and point CHAT_MODERATOR_CONFIG env var at it.",
+
+  "userbot": {
+    "session_dir": "/Users/<you>/.nanoclaw-secrets/telegram-userbot",
+    "env_file": "/Users/<you>/nanoclaw/.env",
+    "api_id_env": "TELEGRAM_USERBOT_API_ID",
+    "api_hash_env": "TELEGRAM_USERBOT_API_HASH"
+  },
+
+  "alerts": {
+    "env_file": "/Users/<you>/nanoclaw/.env",
+    "bot_token_env": "TELEGRAM_BOT_TOKEN",
+    "chat_id": "-1001234567890"
+  },
+
+  "openrouter": {
+    "_comment": "Used only for LLM-fallback moderation. Omit this whole block to run regex-only.",
+    "env_file": "/Users/<you>/.nanoclaw-secrets/openrouter/.env",
+    "env_var": "OPENROUTER_API_KEY",
+    "model": "anthropic/claude-haiku-4.5"
+  },
+
+  "discussion_groups": [
+    {
+      "chat_id": "-1009999999999",
+      "lang": "ru",
+      "welcome_template": "👋 {mention}, добро пожаловать в обсуждение! Правила — в закреплённом сообщении.",
+      "welcome_autodelete_seconds": 300,
+      "moderation": {
+        "enabled": true,
+        "llm_fallback": true,
+        "llm_min_chars": 60
+      }
+    }
+  ],
+
+  "spam_patterns": [
+    {
+      "id": "invest-pyramid",
+      "pattern": "\\b(?:инвест|invest|earnings|заработ\\w*|зарабат\\w*|пирамид|crypto-?ai|usdt|usdt[-_ ]?арбитра)\\b.*\\b(?:доход|profit|guaranteed|быстрый|пассив|passive)\\b",
+      "flags": "iu",
+      "reason": "invest-pyramid lure"
+    },
+    {
+      "id": "telegram-invite",
+      "pattern": "(?:t\\.me/joinchat/|t\\.me/\\+|t\\.me/[a-z0-9_]+_bot\\b)",
+      "flags": "iu",
+      "reason": "join-chat / promo-bot link"
+    },
+    {
+      "id": "porn-keyword",
+      "pattern": "\\b(?:18\\+|hard-?porn|xxx|интим|escort|эскорт)\\b",
+      "flags": "iu",
+      "reason": "explicit content keyword"
+    },
+    {
+      "id": "religious-promo",
+      "pattern": "\\b(?:джамаат|умма|халифат|каʼфир|каф?ир|takfir|hizb-?ut-?tahrir)\\b",
+      "flags": "iu",
+      "reason": "religious campaigning keyword"
+    },
+    {
+      "id": "mass-mention",
+      "pattern": "(?:@\\w+[\\s.,;]+){5,}",
+      "flags": "u",
+      "reason": "5+ user mentions"
+    }
+  ],
+
+  "engagement": {
+    "enabled": true,
+    "db_path": "/Users/<you>/nanoclaw/plugins/chat-moderator/data/engagement.db",
+    "interval_seconds": 14400,
+    "first_run_delay_seconds": 30,
+    "channels": [
+      {
+        "chat_id": "-1009999999999",
+        "label": "@your_channel",
+        "publish_log_path": "/Users/<you>/nanoclaw/scripts/data/published-posts.jsonl",
+        "lang_filter": "ru",
+        "lookback_days": 30,
+        "max_posts": 50
+      }
+    ]
+  }
+}

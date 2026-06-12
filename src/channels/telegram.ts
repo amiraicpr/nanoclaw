@@ -11,7 +11,7 @@ import { createMessagingGroup, getMessagingGroupByPlatform, updateMessagingGroup
 import { grantRole, hasAnyOwner } from '../modules/permissions/db/user-roles.js';
 import { upsertUser } from '../modules/permissions/db/users.js';
 import { createChatSdkBridge, type ReplyContext } from './chat-sdk-bridge.js';
-import { sanitizeTelegramLegacyMarkdown } from './telegram-markdown-sanitize.js';
+import { markdownToTelegramV2 } from './telegram-markdown-v2.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import type { ChannelAdapter, ChannelSetup, InboundMessage } from './adapter.js';
 import { tryConsume } from './telegram-pairing.js';
@@ -216,7 +216,14 @@ registerChannelAdapter('telegram', {
       // the SDK collapses thread.id to the channel id, so behavior is
       // unchanged for them.
       supportsThreads: true,
-      transformOutboundText: sanitizeTelegramLegacyMarkdown,
+      // MarkdownV2 path: convert CommonMark → MarkdownV2 (escapes punctuation,
+      // converts `## H` → `*H*`, `**b**` → `*b*`, `- x` → `• x`, etc.) and
+      // pass through to the adapter as raw text with parse_mode=MarkdownV2.
+      // The chat-adapter patch (patches/@chat-adapter__telegram@4.26.0.patch)
+      // honors the `parseMode` field on the message and skips its CommonMark
+      // roundtrip when `raw` is used.
+      transformOutboundText: markdownToTelegramV2,
+      outboundFormat: { mode: 'rawWithParseMode', parseMode: 'MarkdownV2' },
     });
 
     const botUsernamePromise = fetchBotUsername(token);

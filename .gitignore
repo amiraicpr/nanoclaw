@@ -61,3 +61,17 @@ plane-mcp/node_modules/
 plane-mcp/bun.lock
 plane-mcp/plane-mcp.out.log
 plane-mcp/plane-mcp.err.log
+
+# === CPR backup safety nets (added 2026-06-13) ===
+# Upstream Plane source (92M, nested .git) + login-bot (содержит .env с токеном) — НЕ бэкапим сюда
+external/
+# Дополнительная защита от секретов и сессий (на случай новых файлов)
+.nanoclaw-secrets/
+**/*.session
+**/*secret*
+*.pem
+*.key
+# Plugin runtime DBs (любые, не только cpr_analytics)
+plugins/*/data/*.db
+plugins/*/data/*.db-shm
+plugins/*/data/*.db-wal

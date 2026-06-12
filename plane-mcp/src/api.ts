@@ -176,4 +176,47 @@ export async function listMembers(slug?: string): Promise<Member[]> {
   return Array.isArray(data) ? data : ((data as unknown as PageEnvelope<Member>).results ?? []);
 }
 
+/**
+ * Find the Plane workspace member that corresponds to a Telegram user id.
+ *
+ * The Telegram-login provider creates Plane users with synthetic email
+ * `tg-{telegram_id}@cprmedia.local` (see
+ * `external/plane/apps/api/plane/authentication/provider/oauth/telegram.py`).
+ * We look the member up by that exact email shape.
+ *
+ * Returns null if no match — caller should treat that as "this Telegram user
+ * has not signed into Plane yet, ask them to log in via plane.cprmedia.org".
+ */
+export async function findMemberByTelegramId(telegramId: string, slug?: string): Promise<Member | null> {
+  const email = `tg-${telegramId}@cprmedia.local`;
+  const members = await listMembers(slug);
+  return members.find((m) => m.email?.toLowerCase() === email.toLowerCase()) ?? null;
+}
+
+export interface ProjectMember { id: string; member: string; role: number }
+
+/** Members of a single project (subset of workspace members). */
+export async function listProjectMembers(projectId: string, slug?: string): Promise<ProjectMember[]> {
+  const data = await request<ProjectMember[] | PageEnvelope<ProjectMember>>(
+    `/workspaces/${ws(slug)}/projects/${projectId}/members/`,
+  );
+  return Array.isArray(data) ? data : (data.results ?? []);
+}
+
+/** Convenience: filter the workspace projects down to those the given member belongs to. */
+export async function listProjectsForMember(memberId: string, slug?: string): Promise<Project[]> {
+  const projects = await listProjects(slug);
+  const out: Project[] = [];
+  for (const p of projects) {
+    try {
+      const members = await listProjectMembers(p.id, slug);
+      if (members.some((m) => m.member === memberId)) out.push(p);
+    } catch {
+      // Skip projects whose membership we can't read — better to under-
+      // report than over-report.
+    }
+  }
+  return out;
+}
+
 export const config = { baseUrl, defaultSlug };

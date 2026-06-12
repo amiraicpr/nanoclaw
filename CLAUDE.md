@@ -17,6 +17,18 @@ If you are a fresh install (you ran `git clone`, not `git pull`) and there are n
 
 Personal Claude assistant. See [README.md](README.md) for philosophy and setup. Architecture lives in `docs/`.
 
+## ⚠️ Telegram replies — formatting rule
+
+When sending messages via `mcp__plugin_telegram_telegram__reply` (the @claude-plugins-official/telegram plugin), the plugin does NOT auto-escape MarkdownV2 — raw `**bold**`, lists, links, and especially tables arrive in the chat as ugly literal text.
+
+This project has a **PreToolUse hook** (`.claude/hooks/telegram-mv2-pretool.ts`) that automatically converts markdown → MV2 and sets `format: "markdownv2"` on every reply call. Write replies in natural markdown — the hook handles escaping.
+
+**Rules that still apply (the hook can't fix these):**
+- **No markdown tables.** Telegram MV2 has no table syntax; pipes/dashes just get escaped to literals. Use bulleted lists with bold labels (`**Колонка** · значение`).
+- **Don't pre-convert manually.** Double-conversion produces `\*\*literal\\.\\.` garbage. Just write raw markdown — the hook does it once.
+
+Full doc + porting guide to other projects: `.claude/skills/telegram-mv2/`
+
 ## Quick Context
 
 The host is a single Node process that orchestrates per-session agent containers. Platform messages land via channel adapters, route through an entity model (users → messaging groups → agent groups → sessions), get written into the session's inbound DB, and wake a container. The agent-runner inside the container polls the DB, calls Claude, and writes back to the outbound DB. The host polls the outbound DB and delivers through the same adapter.

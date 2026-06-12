@@ -55,7 +55,25 @@ else
   STATUS=1
 fi
 
-# 5. Free disk space in project dir (need >1GB)
+# 5. Analyzer lag — posts collected >8h ago but still unanalyzed.
+# Catches the failure mode where the cron is running (collection fresh) but
+# the analyzer is dead (API credit, OneCLI key, etc). If we don't watch
+# this, "Aziz Reporter" silently reports "no hokimiyat news" for days while
+# the backlog grows.
+ANALYZE_BACKLOG_THRESHOLD=200
+if [ -f "$DB" ]; then
+  BACKLOG=$(sqlite3 "$DB" "
+    SELECT COUNT(*) FROM posts
+    WHERE collected_at < datetime('now', '-8 hours')
+      AND analyzed_at IS NULL
+  " 2>/dev/null)
+  if [ -n "$BACKLOG" ] && [ "$BACKLOG" -gt "$ANALYZE_BACKLOG_THRESHOLD" ]; then
+    ISSUES+=("analyzer backlog ${BACKLOG} posts >8h old still unanalyzed (threshold ${ANALYZE_BACKLOG_THRESHOLD}) — analysis pipeline may be broken")
+    STATUS=1
+  fi
+fi
+
+# 6. Free disk space in project dir (need >1GB)
 FREE_KB=$(df -k "$PROJECT_DIR" | tail -1 | awk '{print $4}')
 FREE_GB=$(( FREE_KB / 1024 / 1024 ))
 if [ "$FREE_GB" -lt 1 ]; then
@@ -66,7 +84,7 @@ fi
 # Append to log
 {
   if [ "$STATUS" -eq 0 ]; then
-    echo "$NOW OK  latest_post_age=${AGE_HOURS:-?}h tg_age=${TG_AGE_HOURS:-?}h free=${FREE_GB}GB"
+    echo "$NOW OK  latest_post_age=${AGE_HOURS:-?}h tg_age=${TG_AGE_HOURS:-?}h backlog=${BACKLOG:-?} free=${FREE_GB}GB"
   else
     echo "$NOW FAIL ${ISSUES[*]}"
   fi

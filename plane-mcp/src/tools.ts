@@ -121,12 +121,38 @@ const TOOLS = [
   },
   {
     name: "plane_list_members",
-    description: "List workspace members (id, name, email, role). Useful to resolve assignee UUIDs.",
+    description: "List workspace members (id, name, email, role). Useful to resolve assignee UUIDs. Role: 5=guest, 10=member, 15=admin.",
     inputSchema: {
       type: "object",
       properties: {
         workspace_slug: { type: "string" },
       },
+    },
+  },
+  {
+    name: "plane_resolve_telegram_user",
+    description:
+      "Resolve a Telegram user_id to the corresponding Plane workspace Member (the user's Plane uuid, name, role). The Telegram-login provider stores Plane users with synthetic email 'tg-{telegram_id}@cprmedia.local'; this tool looks that up. Returns null when the Telegram user has never signed into Plane (caller should prompt them to log in). CRITICAL: this is the FIRST thing to call before any per-user scoped action — never assume a Plane user_id without resolving from Telegram first.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        telegram_user_id: { type: "string", description: "Telegram user id as a string (e.g. '33823108')" },
+        workspace_slug: { type: "string" },
+      },
+      required: ["telegram_user_id"],
+    },
+  },
+  {
+    name: "plane_my_projects",
+    description:
+      "List the projects a specific workspace Member belongs to. Pass the Plane member uuid (from plane_resolve_telegram_user or plane_list_members). Iterates project membership — slower than plane_list_projects but correctly scopes results. Use this when responding to «мои проекты» from a non-admin user.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        member_id: { type: "string", description: "Plane member uuid" },
+        workspace_slug: { type: "string" },
+      },
+      required: ["member_id"],
     },
   },
 ];
@@ -218,6 +244,20 @@ export function registerTools(server: Server): void {
           );
         case "plane_list_members":
           return ok(await api.listMembers(args.workspace_slug as string));
+        case "plane_resolve_telegram_user":
+          return ok(
+            await api.findMemberByTelegramId(
+              args.telegram_user_id as string,
+              args.workspace_slug as string,
+            ),
+          );
+        case "plane_my_projects":
+          return ok(
+            await api.listProjectsForMember(
+              args.member_id as string,
+              args.workspace_slug as string,
+            ),
+          );
         default:
           return err(`unknown tool: ${name}`);
       }

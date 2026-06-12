@@ -11,5 +11,19 @@
       "Bash(container ls *)",
       "Bash(container system status)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__plugin_telegram_telegram__reply",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/amirai/nanoclaw/.claude/hooks/telegram-mv2-pretool.ts",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

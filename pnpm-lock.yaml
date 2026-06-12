@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   '@chat-adapter/telegram@4.26.0':
-    hash: c3fc3d8f77a80ca518a4782a03e9ac1ad740e8b7b06db4e56d298cbbe1df328f
+    hash: d12abd4ee854529b3f6b772c1f559bc6b370dd6d39f0adae77feaa69501dbc5b
     path: patches/@chat-adapter__telegram@4.26.0.patch
 
 importers:
@@ -15,7 +15,7 @@ importers:
     dependencies:
       '@chat-adapter/telegram':
         specifier: 4.26.0
-        version: 4.26.0(patch_hash=c3fc3d8f77a80ca518a4782a03e9ac1ad740e8b7b06db4e56d298cbbe1df328f)
+        version: 4.26.0(patch_hash=d12abd4ee854529b3f6b772c1f559bc6b370dd6d39f0adae77feaa69501dbc5b)
       '@clack/prompts':
         specifier: ^1.2.0
         version: 1.2.0
@@ -1664,7 +1664,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@chat-adapter/telegram@4.26.0(patch_hash=c3fc3d8f77a80ca518a4782a03e9ac1ad740e8b7b06db4e56d298cbbe1df328f)':
+  '@chat-adapter/telegram@4.26.0(patch_hash=d12abd4ee854529b3f6b772c1f559bc6b370dd6d39f0adae77feaa69501dbc5b)':
     dependencies:
       '@chat-adapter/shared': 4.26.0
       chat: 4.26.0

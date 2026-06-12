@@ -13,6 +13,7 @@ from src.collectors.web_scraper import collect_all_web
 # Используем userbot-bridge через @amiraicpr (MTKruto in NanoClaw).
 from src.collectors.telegram_collector_userbot import collect_all_telegram
 from src.collectors.facebook_apify import collect_facebook
+from src.collectors.facebook_groups_apify import collect_facebook_groups
 from src.analysis.sentiment import analyze_new_posts
 from src.collectors.comments import collect_all_comments
 from src.analysis.comments_analysis import analyze_all_comments
@@ -81,18 +82,26 @@ def run_collect():
 
 
 def run_collect_facebook():
-    """Собирает посты из Facebook (Apify danek/facebook-search-ppr).
+    """Собирает посты из Facebook (Apify): поиск по ключевикам + группы.
 
     Отдельная функция вместо включения в run_collect — FB-сбор платный
     (Apify pay-per-result) и в бюджет $5/мес помещается только ~1 раз
     в день. Вызывается отдельным launchd com.cpr.facebook.
+
+    Запускает оба коллектора по очереди: keyword-search (danek/...) и
+    groups-scraper (apify/...). Каждый может быть выключен независимо
+    через config (enabled: false).
     """
     init_db()
+    results: list[dict] = []
     try:
-        results = collect_facebook()
+        results.extend(collect_facebook())
     except Exception as e:
-        logger.error(f"Facebook сбор упал: {e}")
-        return []
+        logger.error(f"Facebook keyword-search упал: {e}")
+    try:
+        results.extend(collect_facebook_groups())
+    except Exception as e:
+        logger.error(f"Facebook groups-scrape упал: {e}")
     dupes = find_and_mark_duplicates()
     if dupes:
         logger.info(f"FB: найдено дубликатов: {dupes}")

@@ -169,6 +169,25 @@ facebook_apify:
     - "Юнусабад жалоба"
     - "Tashkent hokim"
 
+facebook_groups_apify:
+  # Direct group crawling — much higher signal/noise than keyword search
+  # for monitoring civic/complaint groups. Requires FB session cookies
+  # (the actor authenticates as a real account; FB blocks anonymous
+  # group reads).
+  #
+  # Cookies are read from env var FB_SESSION_COOKIES_JSON (a JSON list of
+  # cookie dicts, exported via EditThisCookie or browser DevTools).
+  enabled: false   # flip to true once cookies are configured
+  actor_id: "apify~facebook-groups-scraper"
+  cookies_env: "FB_SESSION_COOKIES_JSON"
+  max_posts_per_group: 20
+  pause_between_groups_sec: 8
+  save_top_comments: true
+  group_urls: []
+    # - "https://www.facebook.com/groups/potrebitel.uz/"
+    # - "https://www.facebook.com/groups/<numeric_id>/"
+  extra_input: {}
+
 telegram_report:
   chat_id: ""  # ID закрытого канала для отчётов
 

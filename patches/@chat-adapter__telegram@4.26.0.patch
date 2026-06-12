@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index 98101e0668edfa6f5e57f934e4dd366338e4d272..85286241d1f5488c5f119dbe95b153b07ec01c91 100644
+index 98101e0668edfa6f5e57f934e4dd366338e4d272..ea2f25205d886c8988a260cb8798ecf98235ccd7 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -946,6 +946,17 @@ var TelegramAdapter = class {
@@ -20,3 +20,12 @@ index 98101e0668edfa6f5e57f934e4dd366338e4d272..85286241d1f5488c5f119dbe95b153b0
      if (raw.audio) {
        attachments.push(
          this.createAttachment("audio", raw.audio.file_id, {
+@@ -1226,6 +1237,8 @@ var TelegramAdapter = class {
+     return value.replace(LEADING_AT_PATTERN, "").trim() || "bot";
+   }
+   resolveParseMode(message, card) {
++    const explicit = typeof message === "object" && message !== null && typeof message.parseMode === "string" ? message.parseMode : null;
++    if (explicit) return explicit;
+     const hasMarkdown = typeof message === "object" && message !== null && "markdown" in message;
+     return card || hasMarkdown ? TELEGRAM_MARKDOWN_PARSE_MODE : void 0;
+   }

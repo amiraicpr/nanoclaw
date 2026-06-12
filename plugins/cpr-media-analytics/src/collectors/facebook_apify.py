@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import yaml
 
-from src.storage.database import insert_post
+from src.storage.database import get_connection, insert_post
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +114,9 @@ def _item_to_post(item: dict, query: str) -> dict | None:
     else:
         author = str(raw_author) if raw_author else None
 
+    comments_count = item.get("comments_count")
+    shares_count = item.get("reshare_count")
+
     return {
         "source_type": "facebook",
         "source_name": f"FB: {query}",
@@ -126,7 +129,38 @@ def _item_to_post(item: dict, query: str) -> dict | None:
         "published_at": published_at,
         "language": "",
         "author": author,
+        # Carried separately and applied via a follow-up UPDATE — insert_post
+        # ignores unknown keys, but we strip these before passing through.
+        "_comments_count": comments_count if isinstance(comments_count, int) else None,
+        "_shares_count": shares_count if isinstance(shares_count, int) else None,
     }
+
+
+def _update_engagement(external_id: str, comments_count: int | None, shares_count: int | None) -> None:
+    """Refresh comments_count / shares_count on the post matching external_id.
+
+    Called for every fetched item (not just new ones) so engagement metrics
+    stay current across daily collections.
+    """
+    if comments_count is None and shares_count is None:
+        return
+    conn = get_connection()
+    try:
+        sets, params = [], []
+        if comments_count is not None:
+            sets.append("comments_count = ?")
+            params.append(comments_count)
+        if shares_count is not None:
+            sets.append("shares_count = ?")
+            params.append(shares_count)
+        params.append(external_id)
+        conn.execute(
+            f"UPDATE posts SET {', '.join(sets)} WHERE external_id = ?",
+            params,
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def collect_facebook() -> list[dict]:
@@ -161,7 +195,13 @@ def collect_facebook() -> list[dict]:
         added = 0
         for item in items:
             post = _item_to_post(item, q)
-            if post and insert_post(post):
+            if not post:
+                continue
+            comments_count = post.pop("_comments_count", None)
+            shares_count = post.pop("_shares_count", None)
+            is_new = insert_post(post)
+            _update_engagement(post["external_id"], comments_count, shares_count)
+            if is_new:
                 inserted.append(post)
                 added += 1
         logger.info(

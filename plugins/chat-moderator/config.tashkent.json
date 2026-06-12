@@ -1,0 +1,69 @@
+{
+  "_comment": "Tashkent Today / Bugun / Сегодня discussion-groups moderation config. Used by the launchd job com.cpr.chat-moderator.",
+
+  "userbot": {
+    "session_dir": "/Users/amirai/.nanoclaw-secrets/telegram-userbot",
+    "env_file": "/Users/amirai/nanoclaw/.env",
+    "api_id_env": "TELEGRAM_USERBOT_API_ID",
+    "api_hash_env": "TELEGRAM_USERBOT_API_HASH"
+  },
+
+  "alerts": {
+    "env_file": "/Users/amirai/nanoclaw/.env",
+    "bot_token_env": "TELEGRAM_BOT_TOKEN",
+    "chat_id": "-5155689842"
+  },
+
+  "openrouter": {
+    "env_file": "/Users/amirai/.nanoclaw-secrets/openrouter/.env",
+    "env_var": "OPENROUTER_API_KEY",
+    "model": "anthropic/claude-haiku-4.5"
+  },
+
+  "discussion_groups": [
+    {
+      "chat_id": "-1003963813440",
+      "label": "@TashkentSegodnia chat (RU)",
+      "lang": "ru",
+      "welcome_template": "👋 {mention}, добро пожаловать в обсуждение! Здесь делятся мыслями о городе — без спама, политики и рекламы. Закреплённое сообщение → правила.",
+      "welcome_autodelete_seconds": 300,
+      "moderation": { "enabled": true, "llm_fallback": true, "llm_min_chars": 60 }
+    },
+    {
+      "chat_id": "-1003729509961",
+      "label": "@ToshkentBugunNews chat (UZ)",
+      "lang": "uz",
+      "welcome_template": "👋 {mention}, muhokamaga xush kelibsiz! Bu yerda shahar haqida fikrlar almashinadi — spam, siyosat va reklama yo'q. Mahkamlangan xabar → qoidalar.",
+      "welcome_autodelete_seconds": 300,
+      "moderation": { "enabled": true, "llm_fallback": true, "llm_min_chars": 60 }
+    },
+    {
+      "chat_id": "-1003965033903",
+      "label": "@TashkentTodayNews chat (EN)",
+      "lang": "en",
+      "welcome_template": "👋 {mention}, welcome to the discussion! This is where city thoughts are shared — no spam, politics, or ads. Pinned message → rules.",
+      "welcome_autodelete_seconds": 300,
+      "moderation": { "enabled": true, "llm_fallback": true, "llm_min_chars": 60 }
+    }
+  ],
+
+  "spam_patterns": [
+    { "id": "invest-pyramid",  "pattern": "\\b(?:инвест|invest|earnings|заработ\\w*|зарабат\\w*|пирамид|crypto-?ai|usdt|usdt[-_ ]?арбитра)\\b.*\\b(?:доход|profit|guaranteed|быстрый|пассив|passive)\\b", "flags": "iu", "reason": "invest-pyramid lure" },
+    { "id": "telegram-invite", "pattern": "(?:t\\.me/joinchat/|t\\.me/\\+|t\\.me/[a-z0-9_]+_bot\\b)", "flags": "iu", "reason": "join-chat / promo-bot link" },
+    { "id": "porn-keyword",    "pattern": "\\b(?:18\\+|hard-?porn|xxx|интим|escort|эскорт)\\b", "flags": "iu", "reason": "explicit content keyword" },
+    { "id": "religious-promo", "pattern": "\\b(?:джамаат|умма|халифат|каʼфир|каф?ир|takfir|hizb-?ut-?tahrir)\\b", "flags": "iu", "reason": "religious campaigning keyword" },
+    { "id": "mass-mention",    "pattern": "(?:@\\w+[\\s.,;]+){5,}", "flags": "u", "reason": "5+ user mentions" }
+  ],
+
+  "engagement": {
+    "enabled": true,
+    "db_path": "/Users/amirai/nanoclaw/plugins/chat-moderator/data/engagement.db",
+    "interval_seconds": 14400,
+    "first_run_delay_seconds": 30,
+    "channels": [
+      { "chat_id": "-1003508120976", "label": "@TashkentSegodnia",  "publish_log_path": "/Users/amirai/nanoclaw/scripts/data/published-posts.jsonl", "lang_filter": "ru", "lookback_days": 30, "max_posts": 50 },
+      { "chat_id": "-1003755289855", "label": "@ToshkentBugunNews", "publish_log_path": "/Users/amirai/nanoclaw/scripts/data/published-posts.jsonl", "lang_filter": "uz", "lookback_days": 30, "max_posts": 50 },
+      { "chat_id": "-1003933045881", "label": "@TashkentTodayNews", "publish_log_path": "/Users/amirai/nanoclaw/scripts/data/published-posts.jsonl", "lang_filter": "en", "lookback_days": 30, "max_posts": 50 }
+    ]
+  }
+}

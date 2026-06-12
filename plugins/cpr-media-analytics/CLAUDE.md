@@ -45,3 +45,23 @@ Python 3.14 · Claude Haiku · Crawl4AI (headless) · Telethon · SQLite · Tele
 - Фильтр в канал: только посты с `hokimiyat_related=1` (AI-определяет)
 - БД SQLite: `data/cpr_analytics.db`
 - Логи cron: `data/update.log`
+
+## Facebook сборщики
+
+Два независимых FB-коллектора в `src/collectors/`. Оба идут под одним
+launchd-cron `com.cpr.facebook` (1 раз в день), вызываются из
+`run_collect_facebook()`.
+
+- **`facebook_apify.py`** — keyword search через actor `danek/facebook-search-ppr`.
+  Конфиг: `facebook_apify` в config.yaml. Дешёвый ($1-2/мес), но низкий signal/noise.
+  Сохраняет `comments_count` и `shares_count` в `posts`.
+- **`facebook_groups_apify.py`** — групповой crawler (по умолчанию actor
+  `apify/facebook-groups-scraper`). Конфиг: `facebook_groups_apify`. Требует
+  cookies от Facebook-аккаунта через env var `FB_SESSION_COOKIES_JSON` (JSON-список
+  cookie-объектов). При `save_top_comments: true` сохраняет topComments в таблицу
+  `comments`. Список групп в `group_urls`.
+
+Чтобы включить groups-collector: завести FB-аккаунт, экспортировать cookies
+(EditThisCookie или DevTools → Application → Cookies → facebook.com), положить
+весь набор в `.env` как `FB_SESSION_COOKIES_JSON='[{...},{...}]'`, заполнить
+`group_urls` и поставить `enabled: true` в config.yaml.
