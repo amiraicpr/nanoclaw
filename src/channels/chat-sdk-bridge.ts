@@ -12,6 +12,7 @@ import {
   CardText,
   Actions,
   Button,
+  LinkButton,
   type Adapter,
   type ConcurrencyStrategy,
   type Message as ChatMessage,
@@ -358,6 +359,24 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         return;
       }
 
+      // Notice with link buttons — a plain message plus one or more URL
+      // buttons (e.g. a "contact admin" button on a rejection notice).
+      if (content.type === 'link_notice' && content.text) {
+        const buttons = (Array.isArray(content.buttons) ? content.buttons : []) as Array<{
+          label: string;
+          url: string;
+        }>;
+        const noticeText = content.text as string;
+        const card = Card({
+          children: [
+            CardText(noticeText),
+            ...(buttons.length ? [Actions(buttons.map((b) => LinkButton({ label: b.label, url: b.url })))] : []),
+          ],
+        });
+        const result = await adapter.postMessage(tid, { card, fallbackText: noticeText });
+        return result?.id;
+      }
+
       // Ask question card — render as Card with buttons
       if (content.type === 'ask_question' && content.questionId && content.options) {
         const questionId = content.questionId as string;
@@ -368,6 +387,12 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           return;
         }
         const options: NormalizedOption[] = normalizeOptions(content.options as never);
+        // Optional URL buttons (e.g. "Открыть чат") rendered in their own row
+        // below the answer buttons — they navigate, they don't answer the card.
+        const urlButtons = (Array.isArray(content.urlButtons) ? content.urlButtons : []) as Array<{
+          label: string;
+          url: string;
+        }>;
         const card = Card({
           title,
           children: [
@@ -377,6 +402,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
                 Button({ id: `ncq:${questionId}:${opt.value}`, label: opt.label, value: opt.value }),
               ),
             ),
+            ...(urlButtons.length ? [Actions(urlButtons.map((b) => LinkButton({ label: b.label, url: b.url })))] : []),
           ],
         });
         const result = await adapter.postMessage(tid, {

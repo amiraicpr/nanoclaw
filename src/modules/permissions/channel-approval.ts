@@ -46,13 +46,52 @@ import { pickApprovalDelivery, pickApprover } from '../approvals/primitive.js';
 import { createPendingChannelApproval, hasInFlightChannelApproval } from './db/pending-channel-approvals.js';
 
 const APPROVAL_OPTIONS: RawOption[] = [
-  { label: 'Approve', selectedLabel: '✅ Wired', value: 'approve' },
-  { label: 'Ignore', selectedLabel: '🙅 Ignored', value: 'reject' },
+  { label: '✅ Подключить', selectedLabel: '✅ Подключён', value: 'approve' },
+  // Reject WITH a notice to the requester (+ "contact admin" button). Distinct
+  // from Ignore, which silently drops the channel with no message back.
+  { label: '🚫 Отказать', selectedLabel: '🚫 Отказано', value: 'reject_notify' },
+  { label: '🙈 Игнорировать', selectedLabel: '🙈 Игнор', value: 'reject' },
 ];
 
 export interface RequestChannelApprovalInput {
   messagingGroupId: string;
   event: InboundEvent;
+}
+
+export interface SenderDescription {
+  name?: string;
+  username?: string;
+  rawId?: string;
+}
+
+/**
+ * Pull the human-facing identity of whoever triggered the approval out of the
+ * stored event. Mirrors the field-precedence in extractAndUpsertUser
+ * (chat-sdk nests author info; legacy adapters use top-level senderId/sender).
+ */
+export function describeSender(event: InboundEvent): SenderDescription {
+  let c: Record<string, unknown>;
+  try {
+    c = JSON.parse(event.message.content) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+  const author = typeof c.author === 'object' && c.author !== null ? (c.author as Record<string, unknown>) : undefined;
+  const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const name = str(c.senderName) ?? str(author?.fullName) ?? str(author?.userName);
+  const username = str(author?.userName);
+  const rawHandle = str(c.senderId) ?? str(author?.userId) ?? str(c.sender);
+  const rawId = rawHandle?.includes(':') ? rawHandle.split(':').pop() : rawHandle;
+  return { name, username, rawId };
+}
+
+/** Tappable link to open a chat with the sender, where the platform supports
+ * one. Telegram: public @username → t.me link (auto-linked in the card). A
+ * bare numeric id has no reliable public deep link, so we omit it (the id is
+ * shown separately). */
+export function contactUrl(channelType: string, who: SenderDescription): string | undefined {
+  if (channelType === 'telegram' && who.username) return `https://t.me/${who.username}`;
+  return undefined;
 }
 
 export async function requestChannelApproval(input: RequestChannelApprovalInput): Promise<void> {
@@ -104,10 +143,21 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
   const originName = originMg?.name ?? originMg?.platform_id ?? 'an unfamiliar chat';
   const isGroup = originMg?.is_group === 1;
 
-  const title = isGroup ? '📣 Bot mentioned in new chat' : '💬 New direct message';
+  // Identify WHO is asking so the approver can decide. A bare numeric id
+  // (`telegram:1010970396`) is useless — surface the name, @username, a
+  // tappable link to open the chat, and the raw id as a fallback.
+  const who = describeSender(event);
+  const whoLabel = [who.name, who.username ? `@${who.username}` : null].filter(Boolean).join(' · ') || originName;
+  // Tappable contact link → a URL button on the card (instead of inline text)
+  // where the platform gives us one; otherwise the id below is the fallback.
+  const link = contactUrl(originChannelType, who);
+  const urlButtons = link ? [{ label: '🔗 Открыть чат', url: link }] : undefined;
+  const idLine = who.rawId ? `\nID: ${who.rawId}` : '';
+
+  const title = isGroup ? '📣 Бота упомянули в новом чате' : '💬 Новый личный запрос';
   const question = isGroup
-    ? `Your agent was mentioned in ${originName} on ${originChannelType}. Wire it to ${target.name} and let it engage?`
-    : `Someone DM'd your agent on ${originChannelType} (${originName}). Wire it to ${target.name} and let it respond?`;
+    ? `Вашего агента упомянул(а) ${whoLabel} в чате «${originName}» (${originChannelType}). Подключить к «${target.name}» и дать отвечать?${idLine}`
+    : `${whoLabel} написал(а) в личку вашему агенту (${originChannelType}). Подключить к «${target.name}» и дать отвечать?${idLine}`;
 
   createPendingChannelApproval({
     messaging_group_id: messagingGroupId,
@@ -140,6 +190,7 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
         title,
         question,
         options: normalizeOptions(APPROVAL_OPTIONS),
+        ...(urlButtons ? { urlButtons } : {}),
       }),
     );
     log.info('Channel registration card delivered', {
@@ -147,6 +198,30 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
       targetAgentGroupId: target.id,
       approver: delivery.userId,
     });
+
+    // Let the requester know their message was forwarded for approval — so they
+    // aren't left wondering at silence. Skip when the requester chat IS the
+    // approver's DM (owner pinging their own bot) to avoid a duplicate ping.
+    const sameAsApprover = originMg?.platform_id === delivery.messagingGroup.platform_id;
+    if (originMg && !sameAsApprover) {
+      try {
+        await adapter.deliver(
+          originChannelType,
+          originMg.platform_id,
+          null,
+          'chat-sdk',
+          JSON.stringify({
+            text: '✅ Ваш запрос отправлен администратору на подтверждение. Как только его одобрят, я отвечу здесь.',
+          }),
+        );
+      } catch (err) {
+        // Non-fatal: the card (the load-bearing half) already went out.
+        log.warn('Channel registration: requester notice delivery failed', {
+          messagingGroupId,
+          err,
+        });
+      }
+    }
   } catch (err) {
     log.error('Channel registration card delivery failed', {
       messagingGroupId,
@@ -157,3 +232,5 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
 
 export const APPROVE_VALUE = 'approve';
 export const REJECT_VALUE = 'reject';
+/** Reject + notify the requester (with a "contact admin" button). */
+export const REJECT_NOTIFY_VALUE = 'reject_notify';

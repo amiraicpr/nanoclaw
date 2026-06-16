@@ -1,36 +1,45 @@
 ---
 name: telegram-mv2-style
-description: Стиль и оформление постов в Telegram через MarkdownV2. Хост сам конвертит твой обычный CommonMark в MV2 — пиши Markdown как есть, ничего вручную не эскейпь. Этот скилл — про то какие конструкции рендерятся нативно, какие нет, и как собрать сообщение чтобы читалось хорошо и на десктопе, и на мобильном.
+description: Стиль и оформление постов в Telegram. Хост сам отправляет структурный контент (таблицы, заголовки, списки, цитаты, сворачиваемые блоки) как нативные Telegram Rich Messages, а простой текст — через MarkdownV2. Пиши обычный GitHub-Markdown как есть, ничего вручную не эскейпь. Этот скилл — про то какие конструкции рендерятся, и как собрать сообщение чтобы читалось хорошо и на десктопе, и на мобильном.
 ---
 
-# Telegram MV2 — оформление постов
+# Telegram — оформление постов
 
-The host runs your reply through `markdownToTelegramV2` (`src/channels/telegram-markdown-v2.ts`) and ships it with `parse_mode=MarkdownV2`. **You write normal Markdown** — the converter escapes punctuation, downgrades `**bold**` to `*bold*`, turns `## Title` into a bold line, etc. Don't pre-escape anything yourself; you'd double-escape.
+**Пиши обычный GitHub-Flavored Markdown.** Хост сам выбирает путь доставки:
 
-## What renders natively
+- Если в сообщении есть **структура** (таблица, заголовок, список, цитата, код, `<details>`, `**жирный**`, …) — оно уходит как **Telegram Rich Message** (`sendRichMessage`, новый формат от 11.06.2026): таблицы, заголовки, сворачиваемые блоки и выносные цитаты рендерятся **нативно**. Эскейпить ничего не надо, `snake_case` не превращается в курсив.
+- Если это **простой текст** без разметки — уходит как обычное сообщение.
+- Фолбэк на MarkdownV2 встроен на случай ошибки/старого клиента — о нём думать не нужно.
+
+Логика: `src/channels/telegram-rich.ts` (`hasRichFeatures` → `sendRichOrFallback`) поверх старого `telegram-markdown-v2.ts`.
+
+## What renders natively (Rich Markdown — GFM)
 
 | You write | Renders as |
 |-----------|------------|
-| `**bold**` | **bold** |
-| `*italic*` or `_italic_` | _italic_ |
-| `__underline__` | underline |
-| `~~strikethrough~~` | strikethrough |
-| `||spoiler||` | spoiler (tap to reveal) |
-| `` `inline code` `` | `inline code` |
-| ` ```python\n…\n``` ` | fenced code block, with syntax highlighting |
-| `[label](https://…)` | clickable link |
-| `## Heading` (any level) | bold line (no native heading in Telegram) |
-| `- item` / `* item` | `• item` |
-| `1. item` | `1. item` (the dot is auto-escaped) |
-| `> quoted line` | blockquote |
-| `---` (horizontal rule) | dropped |
+| `# Heading … ###### H6` | **настоящий заголовок** (1 крупный … 6 мелкий) |
+| `**bold**` / `*italic*` / `_italic_` | bold / italic |
+| `__bold__` (GFM) / `~~strike~~` / `==marked==` | bold / strikethrough / выделение |
+| `\|\|spoiler\|\|` | спойлер (tap to reveal) |
+| `` `code` `` / ` ```python\n…\n``` ` | inline / блок кода с подсветкой |
+| `[label](https://…)` | кликабельная ссылка |
+| `- item` / `* item` / `1. item` | списки, **вложенность работает** |
+| `- [ ] todo` / `- [x] done` | чек-листы |
+| `\| A \| B \|` + `\|:--\|--:\|` | **нативная таблица** (выравнивание, до 20 колонок) |
+| `> quote` | блок-цитата |
+| `<aside>текст<cite>Автор</cite></aside>` | выносная цитата по центру |
+| `<details open><summary>…</summary>…</details>` | **сворачиваемый блок** (внутри — любой markdown) |
+| `текст[^1]` + `[^1]: …` | сноска |
+| `$x^2$` / `$$E=mc^2$$` | формула (LaTeX) |
+| `<u>` `<sub>` `<sup>` `<footer>` | подчёркнутый / индексы / подвал |
+| `---` | разделитель |
 
-## What does NOT work
+**Используй таблицы для табличных данных** (сделки, метрики, сравнения), `<details>` для длинных приложений, `# заголовки` для структуры отчётов — теперь это рендерится красиво.
 
-- **Tables** — Telegram has no table support. Use a fenced code block for monospace alignment, or restructure as a bulleted list with `*Label:*` prefixes.
-- **Nested lists** — Telegram doesn't indent. Each line renders as flat `• text`. Either flatten or use sub-bullets like `  ◦ sub`.
-- **Images via markdown** (`![alt](url)`) — won't render. Attach files via the message infrastructure if you need an image.
-- **HTML** — we're on MarkdownV2, not HTML mode. Don't use `<b>`, `<i>`, etc.
+## What still does NOT work
+
+- **Локальные картинки через `![](url)`** рендерятся только по HTTP(S)-URL, отдельным блоком. Для локального файла — прикрепляй через `send_file` (тогда сообщение уйдёт обычным путём с вложением, без rich-разметки).
+- **Сверхдлинные сообщения** — лимит rich-тела 32768 символов / 500 блоков. Очень длинное разбивай.
 
 ## Composing a clear message
 
@@ -39,8 +48,10 @@ The host runs your reply through `markdownToTelegramV2` (`src/channels/telegram-
 3. **Bullets over prose for lists ≥ 3 items.** Three or more parallel things → list. One or two → inline.
 4. **Code blocks for anything machine-readable** — paths, commands, IDs, JSON snippets, logs. The monospace font + horizontal scroll makes them legible on mobile.
 5. **Blockquotes for citations.** Use `>` when echoing something the user said or quoting an external source.
-6. **No headings just for structure.** A single `##` to title a long message is fine; multiple headings clutter on mobile. Bold lines work better as section dividers.
-7. **Don't pile on emoji.** One contextual emoji at the start of a status line is plenty.
+6. **Headings are real now — use them for real structure.** `#`/`##` give native headings; good for sectioning a report or digest. Still don't over-segment a short message on mobile.
+7. **Tabular data → a table.** Deals, metrics, comparisons, schedules render as a native table — far clearer than bullet soup. Keep columns ≤ 4-5 for mobile width.
+8. **Long appendix / raw detail → `<details>`.** Keep the message scannable; tuck the long part behind a collapsible summary.
+9. **Don't pile on emoji.** One contextual emoji at the start of a status line is plenty.
 
 ## Examples
 

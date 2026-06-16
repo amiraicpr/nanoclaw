@@ -1,0 +1,97 @@
+# CPR Finance Radar — Part 1: внешнее финансирование предприятий Узбекистана.
+#
+# Источники мониторинга. Тир A — официальные раскрытия институтов и
+# регуляторные страницы. Институциональные страницы скрейпятся Crawl4AI +
+# BeautifulSoup; новостные ленты — feedparser; congress.gov / OECD —
+# Crawl4AI (без API-ключа, парсинг публичных страниц). Где возможно —
+# фильтр по Узбекистану.
+#
+# cadence: радар внешнего фондирования — 1 раз/сутки (поток событий низкий).
+# Каждый коллектор обёрнут в try/except per source и обновляет
+# sources.last_ok_at / last_status (healthcheck — graceful degradation).
+
+# ── Институциональные источники (tier A → deals) ──────────────────
+institutional_sources:
+  - name: "IFC project disclosures"
+    url: "https://disclosures.ifc.org/"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "ADB projects Uzbekistan"
+    url: "https://www.adb.org/projects?countries=uzbekistan"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "EBRD projects Uzbekistan"
+    # Публичный filterlistservlet (JSON, Content-Type text/plain) с UZ-фильтром.
+    url: "https://www.ebrd.com/bin/ebrd_dxp/filterlistservlet?parentPath=/content/ebrd_dxp/uk/en/home/work-with-us/projects&cardType=project&currentPage=1&sortBy=newest-first&countryFilters=%7B%22country-filter%22%3A%5B%22ebrd%3Acountries%2Fuzbekistan%22%5D%7D"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "World Bank projects Uzbekistan"
+    url: "https://projects.worldbank.org/en/projects-operations/projects-list?countrycode_exact=UZ"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "AIIB projects"
+    # Статический data.js со всем списком проектов (`var data=[...]`).
+    url: "https://www.aiib.org/en/projects/list/.content/all-projects-data.js"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "IsDB projects"
+    url: "https://www.isdb.org/projects"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "JICA news"
+    # Server-rendered пресс-релизы по фискальному году (скрейпер берёт FY 2026+2025).
+    url: "https://www.jica.go.jp/english/information/press/2026/index.html"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "US DFC press"
+    # RSS 2.0; скрейпер фильтрует на press-releases + UZ/Tashkent/Central Asia.
+    url: "https://www.dfc.gov/rss.xml"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+  - name: "US EXIM news"
+    url: "https://www.exim.gov/news/press-releases"
+    source_type: "web"
+    cadence: "daily"
+    country_filter: "Uzbekistan"
+
+# ── Регуляторные источники (tier A → regulatory_events) ───────────
+regulatory_sources:
+  - name: "congress.gov Uzbekistan PNTR / Jackson-Vanik"
+    url: "https://www.congress.gov/search?q=Uzbekistan%20normal%20trade%20relations"
+    source_type: "web"
+    cadence: "daily"
+    # Также отслеживать поимённо по номерам: HR 5917, S 3013, H.R.1024.
+    track_bills:
+      - "HR 5917"
+      - "S 3013"
+      - "H.R.1024"
+
+  - name: "OECD country risk classification"
+    # Каноничный «current» PDF на CDN content/dam — HTTP 200 к нормальному
+    # User-Agent (без anti-bot). HTML-страницы темы за Akamai отдают 403.
+    # Слаг "-current-" всегда указывает на актуальную классификацию.
+    url: "https://www.oecd.org/content/dam/oecd/en/topics/policy-sub-issues/country-risk-classification/cre-crc-current-english.pdf"
+    source_type: "web"
+    cadence: "daily"
+
+# ── AI-анализ ────────────────────────────────────────────────────
+analysis:
+  model: "claude-haiku-4-5"
+  backend: "claude_cli"   # ANALYSIS_BACKEND override; claude_cli по умолчанию
+  temperature: 0

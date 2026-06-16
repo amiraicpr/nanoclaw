@@ -16,7 +16,9 @@
  * access gate is not registered and core defaults to allow-all.
  */
 import { recordDroppedMessage } from '../../db/dropped-messages.js';
-import { createMessagingGroupAgent, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
+import { createMessagingGroupAgent, getMessagingGroup, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
+import { getDeliveryAdapter } from '../../delivery.js';
+import { readEnvFile } from '../../env.js';
 import {
   routeInbound,
   setAccessGate,
@@ -30,7 +32,7 @@ import { registerResponseHandler, type ResponsePayload } from '../../response-re
 import { log } from '../../log.js';
 import type { MessagingGroup, MessagingGroupAgent } from '../../types.js';
 import { canAccessAgentGroup } from './access.js';
-import { requestChannelApproval } from './channel-approval.js';
+import { requestChannelApproval, REJECT_NOTIFY_VALUE } from './channel-approval.js';
 import { addMember } from './db/agent-group-members.js';
 import { deletePendingChannelApproval, getPendingChannelApproval } from './db/pending-channel-approvals.js';
 import { deletePendingSenderApproval, getPendingSenderApproval } from './db/pending-sender-approvals.js';
@@ -280,6 +282,33 @@ setChannelRequestGate(async (mg, event) => {
  * Deny: set `messaging_groups.denied_at = now()` so future mentions on
  * this channel drop silently until an admin explicitly wires it.
  */
+/**
+ * Notify a rejected requester in their origin chat that access was declined,
+ * with a "contact admin" URL button (ADMIN_CONTACT_URL in env) so they can
+ * reach a human instead of being silently dropped. Best-effort: never throws.
+ */
+async function notifyRequesterRejected(messagingGroupId: string): Promise<void> {
+  try {
+    const mg = getMessagingGroup(messagingGroupId);
+    const adapter = getDeliveryAdapter();
+    if (!mg || !adapter) return;
+    const contactUrl = readEnvFile(['ADMIN_CONTACT_URL']).ADMIN_CONTACT_URL;
+    const text =
+      '🚫 Ваш запрос на доступ к ассистенту отклонён администратором.\n' +
+      'Если это ошибка или есть вопрос — свяжитесь с администратором.';
+    const buttons = contactUrl ? [{ label: '✉️ Связаться с администратором', url: contactUrl }] : [];
+    await adapter.deliver(
+      mg.channel_type,
+      mg.platform_id,
+      null,
+      'chat-sdk',
+      JSON.stringify({ type: 'link_notice', text, buttons }),
+    );
+  } catch (err) {
+    log.warn('Failed to notify requester of rejection', { messagingGroupId, err });
+  }
+}
+
 async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<boolean> {
   const row = getPendingChannelApproval(payload.questionId);
   if (!row) return false;
@@ -304,10 +333,14 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
   if (!approved) {
     setMessagingGroupDeniedAt(row.messaging_group_id, new Date().toISOString());
     deletePendingChannelApproval(row.messaging_group_id);
+    if (payload.value === REJECT_NOTIFY_VALUE) {
+      await notifyRequesterRejected(row.messaging_group_id);
+    }
     log.info('Channel registration denied', {
       messagingGroupId: row.messaging_group_id,
       agentGroupId: row.agent_group_id,
       approverId,
+      notified: payload.value === REJECT_NOTIFY_VALUE,
     });
     return true;
   }

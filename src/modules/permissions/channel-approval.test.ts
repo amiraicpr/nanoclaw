@@ -145,7 +145,9 @@ describe('unknown-channel registration flow', () => {
     await routeInbound(groupMention('chat-new'));
     await new Promise((r) => setTimeout(r, 10));
 
-    expect(deliverMock).toHaveBeenCalledTimes(1);
+    // Two deliveries: the approval card to the owner, then a "forwarded" notice
+    // back to the requester's chat.
+    expect(deliverMock).toHaveBeenCalledTimes(2);
     const [channel, platformId, thread, kind, content] = deliverMock.mock.calls[0];
     expect(channel).toBe('telegram');
     expect(platformId).toBe('dm-owner'); // delivered to owner's DM
@@ -155,6 +157,11 @@ describe('unknown-channel registration flow', () => {
     expect(payload.type).toBe('ask_question');
     // Card names the target agent so the owner knows what they're wiring to.
     expect(payload.question).toContain('Andy');
+
+    // Second call: requester notice into the origin chat (not the owner DM).
+    const notice = deliverMock.mock.calls[1];
+    expect(notice[1]).toBe('chat-new');
+    expect(JSON.parse(notice[4] as string).text).toContain('отправлен');
 
     const { getDb } = await import('../../db/connection.js');
     const rows = getDb().prepare('SELECT * FROM pending_channel_approvals').all() as Array<{
@@ -168,7 +175,9 @@ describe('unknown-channel registration flow', () => {
     await routeInbound(dmEvent('dm-new-user'));
     await new Promise((r) => setTimeout(r, 10));
 
-    expect(deliverMock).toHaveBeenCalledTimes(1);
+    // Card to owner + notice to the requester DM.
+    expect(deliverMock).toHaveBeenCalledTimes(2);
+    expect(deliverMock.mock.calls[1][1]).toBe('dm-new-user');
     const { getDb } = await import('../../db/connection.js');
     const count = (getDb().prepare('SELECT COUNT(*) AS c FROM pending_channel_approvals').get() as { c: number }).c;
     expect(count).toBe(1);
@@ -181,10 +190,34 @@ describe('unknown-channel registration flow', () => {
     await routeInbound(groupMention('chat-busy', '@bot still here'));
     await new Promise((r) => setTimeout(r, 10));
 
-    expect(deliverMock).toHaveBeenCalledTimes(1);
+    // Only the first mention delivers (card + notice = 2); the second is deduped.
+    expect(deliverMock).toHaveBeenCalledTimes(2);
     const { getDb } = await import('../../db/connection.js');
     const count = (getDb().prepare('SELECT COUNT(*) AS c FROM pending_channel_approvals').get() as { c: number }).c;
     expect(count).toBe(1);
+  });
+
+  it('puts a contact URL button on the card when the sender has a @username', async () => {
+    const { routeInbound } = await import('../../router.js');
+    await routeInbound({
+      channelType: 'telegram',
+      platformId: 'chat-named',
+      threadId: 'thread-1',
+      message: {
+        id: 'msg-named',
+        kind: 'chat' as const,
+        // chat-sdk nests author identity; describeSender reads author.userName.
+        content: JSON.stringify({ author: { userId: 'tg:42', userName: 'cooluser', fullName: 'Cool User' } }),
+        timestamp: now(),
+        isMention: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const card = JSON.parse(deliverMock.mock.calls[0][4] as string);
+    expect(card.urlButtons).toEqual([{ label: '🔗 Открыть чат', url: 'https://t.me/cooluser' }]);
+    // The URL moved out of the question text into the button.
+    expect(card.question).not.toContain('t.me');
   });
 
   it('approve → creates wiring, admits triggering sender, replays', async () => {

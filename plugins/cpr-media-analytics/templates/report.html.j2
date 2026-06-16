@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ L.report_title }} — {{ d.meta.date }} ({{ d.meta.period }}, {{ lang|upper }})</title>
+<style>
+  :root{
+    --accent:#0e7490; --accent2:#155e75; --bg:#f4f6f8; --card:#ffffff;
+    --ink:#1f2937; --muted:#64748b; --line:#e2e8f0;
+    --pos:#22c55e; --neu:#94a3b8; --neg:#ef4444;
+    --pos-bg:#f0fdf4; --neg-bg:#fef2f2; --warn-bg:#fffbeb;
+  }
+  *{box-sizing:border-box;}
+  body{font-family:-apple-system,"Segoe UI",system-ui,sans-serif;background:var(--bg);
+    color:var(--ink);margin:0;line-height:1.5;font-size:15px;}
+  .wrap{max-width:920px;margin:0 auto;padding:20px;}
+  header.rep{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;
+    border-radius:14px;padding:22px 26px;margin-bottom:18px;}
+  header.rep h1{margin:0;font-size:24px;letter-spacing:.2px;}
+  header.rep .sub{opacity:.92;font-size:14px;margin-top:4px;}
+  header.rep .meta{opacity:.8;font-size:12px;margin-top:10px;}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;
+    padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 3px rgba(15,23,42,.04);}
+  h2{color:var(--accent);font-size:18px;margin:0 0 14px;padding-bottom:8px;
+    border-bottom:2px solid var(--line);}
+  h3{font-size:15px;margin:14px 0 6px;}
+  a{color:var(--accent);text-decoration:none;} a:hover{text-decoration:underline;}
+  .muted{color:var(--muted);} .small{font-size:12.5px;}
+  .banner{background:var(--warn-bg);border:1px solid #fcd34d;border-radius:10px;
+    padding:10px 14px;margin-bottom:16px;font-size:13.5px;}
+  /* KPI */
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;}
+  .kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;}
+  .kpi .v{font-size:24px;font-weight:700;} .kpi .l{font-size:11.5px;color:var(--muted);
+    text-transform:uppercase;letter-spacing:.4px;} .kpi.neg .v{color:var(--neg);}
+  .kpi.pos .v{color:var(--pos);}
+  /* exec summary */
+  ul.exec{margin:0;padding-left:20px;} ul.exec li{margin:6px 0;}
+  /* temperature */
+  .temp{display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+  .temp .big{font-size:30px;font-weight:700;}
+  .temp .bar{font-family:ui-monospace,Menlo,monospace;font-size:18px;letter-spacing:2px;}
+  .temp .bd{font-size:13px;color:var(--muted);margin-top:8px;}
+  .temp .bd span{display:inline-block;margin-right:14px;}
+  /* charts layout */
+  .two{display:grid;grid-template-columns:200px 1fr;gap:20px;align-items:center;}
+  .legend{font-size:13px;} .legend i{display:inline-block;width:10px;height:10px;
+    border-radius:2px;margin-right:6px;vertical-align:middle;}
+  .chart text{font-family:-apple-system,system-ui,sans-serif;}
+  .donut-num{font-size:26px;font-weight:700;fill:var(--neg);}
+  .donut-lbl{font-size:11px;fill:var(--muted);}
+  .bar-lbl{font-size:12.5px;fill:var(--ink);} .bar-val{font-size:11px;fill:#fff;font-weight:600;}
+  .bar-tot{font-size:11px;fill:var(--muted);} .ax{font-size:10px;fill:var(--muted);}
+  /* clusters */
+  .cluster{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px;}
+  .cluster .top{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;}
+  .cluster h3{margin:0;color:var(--accent2);}
+  .pill{background:var(--neg-bg);color:var(--neg);border-radius:20px;padding:2px 10px;
+    font-size:12px;font-weight:600;}
+  .pill.cnt{background:#eef2ff;color:#4f46e5;}
+  .evidence{margin:10px 0;padding-left:0;list-style:none;}
+  .evidence li{font-size:13.5px;padding:5px 0;border-bottom:1px dashed var(--line);}
+  .rec{background:var(--pos-bg);border:1px solid #bbf7d0;border-radius:10px;padding:12px 14px;margin-top:10px;}
+  .rec .draft{display:inline-block;background:#fde68a;color:#92400e;border-radius:6px;
+    padding:1px 8px;font-size:11px;font-weight:600;margin-left:6px;}
+  .rec table{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px;}
+  .rec td{padding:3px 6px;vertical-align:top;} .rec td.k{color:var(--muted);width:130px;white-space:nowrap;}
+  .we{margin-top:10px;font-size:13px;}
+  .we li{margin:6px 0;} .we .rel{color:var(--muted);font-size:12px;}
+  /* tables */
+  table.grid{width:100%;border-collapse:collapse;font-size:13.5px;}
+  table.grid th,table.grid td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;}
+  table.grid th{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.4px;}
+  table.grid td.num{text-align:right;font-variant-numeric:tabular-nums;}
+  .neg-cell{color:var(--neg);font-weight:600;}
+  /* comments */
+  .cbars{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:12px;}
+  .cbar{border-radius:10px;padding:12px;text-align:center;}
+  .cbar.p{background:var(--pos-bg);} .cbar.c{background:var(--neg-bg);} .cbar.n{background:#f1f5f9;}
+  .cbar .v{font-size:22px;font-weight:700;}
+  .quote{border-left:3px solid var(--line);padding:4px 0 4px 12px;margin:8px 0;font-size:13.5px;}
+  .quote.negative{border-color:var(--neg);} .quote.positive{border-color:var(--pos);}
+  .quote .a{color:var(--muted);font-size:12px;}
+  /* posts */
+  .post{padding:10px 0;border-bottom:1px solid var(--line);font-size:13.5px;}
+  .post .t{font-weight:600;} .post .m{color:var(--muted);font-size:12px;margin-top:2px;}
+  .tag{display:inline-block;background:#f1f5f9;border-radius:5px;padding:1px 7px;
+    font-size:11px;color:var(--muted);margin-right:5px;}
+  footer.rep{color:var(--muted);font-size:12px;text-align:center;padding:18px 0;}
+  /* print → PDF */
+  @media print{
+    body{background:#fff;font-size:11.5pt;}
+    .wrap{max-width:none;padding:0;}
+    .card,.cluster{box-shadow:none;break-inside:avoid;}
+    header.rep{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    .card,.kpi,.rec,.cbar,.pill,header.rep{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    h2{break-after:avoid;} .cluster{page-break-inside:avoid;}
+    a[href]:after{content:"";}
+  }
+  @media (max-width:600px){ .two{grid-template-columns:1fr;} .cbars{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="rep">
+    <h1>📊 {{ L.report_title }}</h1>
+    <div class="sub">{{ L.subtitle }} · {{ d.meta.period_label }}</div>
+    <div class="meta">{{ L.window }}: {{ d.meta.window_label }} · {{ L.generated }}: {{ d.meta.generated_at }} · {{ L.lang_name }}</div>
+  </header>
+
+  {% if not d.meta.get("translation_ok", True) and lang == "uz" %}
+  <div class="banner">⚠️ Avtomatik tarjima qisman amalga oshmadi — ayrim matnlar rus tilida qoldi.</div>
+  {% endif %}
+
+  <!-- KPI -->
+  <div class="card">
+    <div class="kpis">
+      <div class="kpi"><div class="v">{{ d.kpi.total }}</div><div class="l">{{ L.kpi_total }}</div></div>
+      <div class="kpi"><div class="v">{{ d.kpi.hokimiyat }}</div><div class="l">{{ L.kpi_hok }}</div></div>
+      <div class="kpi neg"><div class="v">{{ d.kpi.negative }}</div><div class="l">{{ L.kpi_neg }} ({{ d.kpi.neg_percent }}%)</div></div>
+      <div class="kpi pos"><div class="v">{{ d.kpi.positive }}</div><div class="l">{{ L.kpi_pos }}</div></div>
+      <div class="kpi"><div class="v">{{ d.kpi.sources }}</div><div class="l">{{ L.kpi_sources }}</div></div>
+      <div class="kpi"><div class="v">{{ d.kpi.comments }}</div><div class="l">{{ L.kpi_comments }}</div></div>
+      <div class="kpi"><div class="v">{{ d.kpi.complaints }}</div><div class="l">{{ L.kpi_complaints }}</div></div>
+    </div>
+  </div>
+
+  <!-- Executive summary -->
+  <div class="card">
+    <h2>📝 {{ L.exec_summary }}</h2>
+    <ul class="exec">
+      {% for item in d.executive_summary %}<li>{{ item }}</li>{% endfor %}
+    </ul>
+  </div>
+
+  <!-- Temperature -->
+  {% if d.temperature.value %}
+  <div class="card">
+    <h2>🌡 {{ L.temperature }}</h2>
+    <div class="temp">
+      <div class="big">{{ d.temperature.value }}/10 {{ d.temperature.emoji }}</div>
+      <div>
+        <div class="bar">{{ d.temperature.bar }}</div>
+        <div style="font-weight:600">{{ d.temperature.level }}</div>
+      </div>
+    </div>
+    <div class="temp bd">
+      {% for b in d.temperature.breakdown %}<span>{{ b.label }}: <b>{{ b.val }}</b></span>{% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Sentiment + platform -->
+  <div class="card">
+    <h2>🎯 {{ L.sentiment_overall }}</h2>
+    <div class="two">
+      <div>{{ charts.donut|safe }}</div>
+      <div class="legend">
+        <p><i style="background:{{C_POS}}"></i>{{ L.pos }}: <b>{{ d.kpi.positive }}</b></p>
+        <p><i style="background:{{C_NEU}}"></i>{{ L.neu }}: <b>{{ d.kpi.neutral }}</b></p>
+        <p><i style="background:{{C_NEG}}"></i>{{ L.neg }}: <b>{{ d.kpi.negative }}</b></p>
+      </div>
+    </div>
+    {% if charts.platforms %}
+    <h3>{{ L.platform_sentiment }}</h3>
+    {{ charts.platforms|safe }}
+    {% endif %}
+  </div>
+
+  <!-- Dynamics -->
+  {% if charts.dynamics %}
+  <div class="card">
+    <h2>📈 {{ L.dynamics }}</h2>
+    {{ charts.dynamics|safe }}
+    <div class="legend small"><i style="background:{{C_ACCENT}}"></i>{{ L.dyn_total }}
+      &nbsp;&nbsp;<i style="background:{{C_NEG}}"></i>{{ L.dyn_neg }}</div>
+  </div>
+  {% endif %}
+
+  <!-- Issue clusters -->
+  <div class="card">
+    <h2>🧩 {{ L.clusters }}</h2>
+    {% for cl in d.issue_clusters %}
+    <div class="cluster">
+      <div class="top">
+        <h3>{{ loop.index }}. {{ cl.label }}</h3>
+        <div>
+          <span class="pill cnt">{{ cl.count }} {{ L.kpi_total|lower }}</span>
+          {% if cl.neg_count %}<span class="pill">{{ cl.neg_count }} {{ L.neg_short }}</span>{% endif %}
+        </div>
+      </div>
+      {% if cl.evidence %}
+      <div class="small muted" style="margin-top:8px">{{ L.evidence }}:</div>
+      <ul class="evidence">
+        {% for e in cl.evidence %}
+        <li>{{ TIER_BADGE.get(e.tier,"🔴") }} {{ SENT_DOT.get(e.sentiment_label,"⚪") }}
+          {% if e.url %}<a href="{{ e.url }}" target="_blank">{{ e.title }}</a>{% else %}{{ e.title }}{% endif %}
+          <span class="muted">— {{ e.source_name }}{% if e.district %}, {{ e.district }}{% endif %}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+
+      <div class="rec">
+        <b>💡 {{ L.recommendation }}</b>
+        {% if cl.recommendation.is_draft %}<span class="draft">{{ L.rec_draft }}</span>{% endif %}
+        <table>
+          <tr><td class="k">{{ L.rec_org }}</td><td>{{ cl.recommendation.org }}</td></tr>
+          <tr><td class="k">{{ L.rec_deadline }}</td><td>{{ cl.recommendation.deadline }}</td></tr>
+          <tr><td class="k">{{ L.rec_kpi }}</td><td>{{ cl.recommendation.kpi }}</td></tr>
+        </table>
+        <div class="small" style="margin-top:6px">{{ cl.recommendation.text }}</div>
+
+        <div class="we">
+          <b>🌍 {{ L.world_examples }}</b>
+          <ul>
+            {% for w in cl.world_examples %}
+            <li>{{ w.title }} — <a href="{{ w.url }}" target="_blank">{{ w.org }}</a><br>
+              <span class="muted">{{ w.effect }}</span><br>
+              <span class="rel">✓ {{ w.reliability }}</span></li>
+            {% endfor %}
+          </ul>
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <!-- Comments -->
+  {% if d.comments.total %}
+  <div class="card">
+    <h2>💬 {{ L.comments_analysis }}</h2>
+    <div class="cbars">
+      <div class="cbar p"><div class="v" style="color:var(--pos)">{{ d.comments.praise }}</div>{{ L.c_praise }}</div>
+      <div class="cbar c"><div class="v" style="color:var(--neg)">{{ d.comments.criticism }}</div>{{ L.c_criticism }}</div>
+      <div class="cbar n"><div class="v">{{ d.comments.neutral }}</div>{{ L.c_neutral }}</div>
+    </div>
+    <div class="small muted">{{ d.comments.total }} {{ L.kpi_comments|lower }}, {{ d.comments.complaints }} {{ L.c_complaints }}</div>
+    {% for q in d.comments.samples[:6] %}
+    <div class="quote {{ q.label }}">{{ q.content }}<div class="a">— {{ q.author }}</div></div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <!-- Officials + districts -->
+  <div class="card">
+    <div class="two" style="grid-template-columns:1fr 1fr;align-items:start">
+      <div>
+        <h2>👔 {{ L.officials }}</h2>
+        {% if d.officials %}
+        <table class="grid">
+          {% for o in d.officials %}
+          <tr><td>{{ o.name }}</td><td class="num">{{ o.count }} {{ L.mentions }}</td></tr>
+          {% endfor %}
+        </table>
+        {% else %}<p class="muted small">{{ L.no_data }}</p>{% endif %}
+      </div>
+      <div>
+        <h2>🏘 {{ L.districts }}</h2>
+        {% if d.districts %}
+        <table class="grid">
+          <tr><th>{{ L.districts }}</th><th class="num">{{ L.kpi_total }}</th><th class="num">{{ L.neg_short }}</th></tr>
+          {% for r in d.districts %}
+          <tr><td>{{ r.district }}</td><td class="num">{{ r.cnt }}</td>
+            <td class="num {% if r.neg %}neg-cell{% endif %}">{{ r.neg }}</td></tr>
+          {% endfor %}
+        </table>
+        {% else %}<p class="muted small">{{ L.no_data }}</p>{% endif %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Posts sample -->
+  <div class="card">
+    <h2>📰 {{ L.posts_sample }}</h2>
+    <div class="small muted" style="margin-bottom:8px">{{ L.trust_note }}</div>
+    {% for p in d.posts_sample %}
+    <div class="post">
+      <div class="t">{{ TIER_BADGE.get(p.tier,"🔴") }} {{ SENT_DOT.get(p.sentiment_label,"⚪") }}
+        {% if p.url %}<a href="{{ p.url }}" target="_blank">{{ p.title }}</a>{% else %}{{ p.title }}{% endif %}</div>
+      {% if p.summary %}<div class="m">{{ p.summary }}</div>{% endif %}
+      <div class="m">
+        <span class="tag">{{ p.source_name }}</span>
+        {% if p.issue_type %}<span class="tag">{{ p.issue_type }}</span>{% endif %}
+        {% if p.district %}<span class="tag">{{ p.district }}</span>{% endif %}
+        {% if p.officials %}<span class="tag">👤 {{ p.officials }}</span>{% endif %}
+        <span class="tag">{{ "%+.1f"|format(p.score) }}</span>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <footer class="rep">{{ L.footer }}</footer>
+</div>
+</body>
+</html>

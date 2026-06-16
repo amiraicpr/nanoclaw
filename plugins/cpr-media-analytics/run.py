@@ -36,6 +36,7 @@ from src.scheduler import (
     run_collect_facebook,
     run_analyze, run_collect_comments, run_analyze_comments,
     run_pipeline, run_report, run_full_monitor, run_quick_update, run_focus,
+    run_collect_social, run_collect_tg_comments, run_report_v2,
 )
 
 
@@ -74,6 +75,26 @@ def cmd_collect_web(args):
 def cmd_collect_telegram(args):
     init_db()
     _print_collected(run_collect_telegram())
+
+
+def cmd_collect_social(args):
+    """Сбор Instagram + YouTube (Apify, платный)."""
+    init_db()
+    _print_collected(run_collect_social())
+
+
+def cmd_collect_tg_comments(args):
+    """Сбор комментариев из linked-чатов Telegram (userbot, бесплатно)."""
+    init_db()
+    res = run_collect_tg_comments()
+    print(f"Собрано TG-комментариев: {len(res)}")
+
+
+def cmd_report_v2(args):
+    """Новый отчёт v2 (RU+UZ HTML + рекомендации) → Telegram-канал."""
+    init_db()
+    res = run_report_v2(period=getattr(args, "period", "am"))
+    print(f"report-v2 [{getattr(args,'period','am')}]: {res}")
 
 
 def cmd_collect_facebook(args):
@@ -256,6 +277,10 @@ def main():
     sub.add_parser("collect-web", help="Собрать только web-скрейпинг")
     sub.add_parser("collect-telegram", help="Собрать из Telegram-каналов")
     sub.add_parser("collect-facebook", help="Собрать посты из Facebook (Apify, платный)")
+    sub.add_parser("collect-social", help="Собрать Instagram + YouTube (Apify, платный)")
+    sub.add_parser("collect-tg-comments", help="Собрать комментарии из linked-чатов Telegram")
+    p_rv2 = sub.add_parser("report-v2", help="Новый отчёт v2 (RU+UZ HTML + рекомендации) → Telegram")
+    p_rv2.add_argument("--period", default="am", choices=["am", "pm"], help="am — утро (вчера), pm — вечер (сегодня)")
     sub.add_parser("telegram-auth", help="Авторизация Telethon (один раз)")
     sub.add_parser("analyze", help="Анализ тональности")
     sub.add_parser("collect-comments", help="Собрать комментарии (gazeta.uz)")
@@ -295,6 +320,9 @@ def main():
         "collect-web": cmd_collect_web,
         "collect-telegram": cmd_collect_telegram,
         "collect-facebook": cmd_collect_facebook,
+        "collect-social": cmd_collect_social,
+        "collect-tg-comments": cmd_collect_tg_comments,
+        "report-v2": cmd_report_v2,
         "telegram-auth": cmd_telegram_auth,
         "collect-comments": cmd_collect_comments,
         "comments-stats": cmd_comments_stats,

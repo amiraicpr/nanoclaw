@@ -12,6 +12,7 @@ import { grantRole, hasAnyOwner } from '../modules/permissions/db/user-roles.js'
 import { upsertUser } from '../modules/permissions/db/users.js';
 import { createChatSdkBridge, type ReplyContext } from './chat-sdk-bridge.js';
 import { markdownToTelegramV2 } from './telegram-markdown-v2.js';
+import { richDeliver } from './telegram-rich.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import type { ChannelAdapter, ChannelSetup, InboundMessage } from './adapter.js';
 import { tryConsume } from './telegram-pairing.js';
@@ -236,6 +237,33 @@ registerChannelAdapter('telegram', {
           onInbound: createPairingInterceptor(botUsernamePromise, hostConfig.onInbound, token),
         };
         return withRetry(() => bridge.setup(intercepted), 'bridge.setup');
+      },
+      // Rich Messages upgrade: for ordinary text replies whose content carries
+      // structure the legacy MarkdownV2 path renders poorly (tables, headings,
+      // collapsible details, pull quotes), send a native Telegram Rich Message
+      // (sendRichMessage, GFM dialect) instead. sendRichOrFallback degrades to
+      // MarkdownV2 → plain on its own, so a successful return means delivered.
+      // Everything else (edits, reactions, ask_question cards, file-only sends,
+      // plain prose, oversized messages needing chunking) falls through to the
+      // unchanged bridge.deliver path.
+      async deliver(platformId, threadId, message): Promise<string | undefined> {
+        try {
+          const outcome = await richDeliver(token, platformId, threadId, message);
+          if (outcome.handled) {
+            if (outcome.via !== 'rich') {
+              log.warn('Telegram rich send degraded', { via: outcome.via, error: outcome.error });
+            }
+            return outcome.id;
+          }
+          if (outcome.error) {
+            // Rich was attempted but every tier failed (e.g. oversized message
+            // needing chunking) — fall through to the bridge.
+            log.warn('Telegram rich send failed, falling back to bridge', { error: outcome.error });
+          }
+        } catch (err) {
+          log.error('Telegram rich send threw, falling back to bridge', { err });
+        }
+        return bridge.deliver(platformId, threadId, message);
       },
     };
     return wrapped;

@@ -222,3 +222,55 @@ scheduler:
   rss_interval_minutes: 15
   report_time: "09:00"
   timezone: "Asia/Tashkent"
+
+# ── Новый отчётный слой (RU+UZ HTML + рекомендации), 2 раза в день ──
+reports_v2:
+  enabled: true
+  output_dir: "data/reports"
+  languages: ["ru", "uz"]
+  public_base_url: ""        # напр. https://reports.cpr.uz/ → включит URL-кнопку
+  model: "claude-haiku-4-5"
+  schedule:
+    morning: "08:00"
+    evening: "17:30"
+  timezone: "Asia/Tashkent"
+
+# ── Instagram через Apify (направление: соцсети) ──
+instagram_apify:
+  enabled: true
+  hashtags: ["toshkent", "tashkent", "ташкент", "тошкент"]
+  profiles: []              # вписать офиц. handle хокимията, когда подтверждён
+  results_per_target: 8
+  lookback_days: 2
+  pause_between_targets_sec: 5
+
+# ── YouTube через Apify ──
+youtube_apify:
+  enabled: true
+  queries:
+    - "Тошкент хоким Умурзоқов"
+    - "Шавкат Умурзаков Ташкент"
+    - "Tashkent hokim"
+    - "Ташкент хокимият"
+  results_per_query: 8
+  sorting_order: "date"
+  date_filter: "week"
+  pause_between_queries_sec: 5
+
+# ── Комментарии Facebook (Apify) ──
+facebook_comments_apify:
+  enabled: false            # включить, когда готовы тратить CU
+  actor_id: "apify~facebook-comments-scraper"
+  results_per_post: 30
+  max_posts_per_run: 15
+  min_comments_count: 10
+  lookback_days: 7
+  include_nested: false
+  pause_between_posts_sec: 5
+
+# ── Комментарии Telegram (linked discussion chats, userbot, бесплатно) ──
+telegram_comments:
+  enabled: true
+  limit: 30
+  max_comments: 50
+  max_age_days: 3

@@ -24,6 +24,11 @@ from src.analysis.focus_report import (
     generate_short_focus_report, generate_detailed_focus_report, generate_sources_block,
 )
 from src.research.topic_research import research_topic, fetch_and_ingest
+# Новые направления: соцсети (IG/YT через Apify) + комментарии TG + отчёт v2.
+from src.collectors.instagram_apify import collect_instagram
+from src.collectors.youtube_apify import collect_youtube
+from src.collectors.telegram_comments_userbot import collect_all_telegram_comments
+from src.delivery.report_delivery import deliver_report
 
 logger = logging.getLogger(__name__)
 CONFIG_PATH = Path(__file__).parent.parent / "config.yaml"
@@ -190,6 +195,64 @@ def run_report():
 
     init_db()
     asyncio.run(send_hokimiyat_reports(bot_token, chat_id, keywords))
+
+
+def run_collect_social():
+    """Сбор Instagram + YouTube через Apify (платно, отдельный launchd)."""
+    init_db()
+    results: list[dict] = []
+    try:
+        results.extend(collect_instagram())
+    except Exception as e:
+        logger.error(f"Instagram collect упал: {e}")
+    try:
+        results.extend(collect_youtube())
+    except Exception as e:
+        logger.error(f"YouTube collect упал: {e}")
+    dupes = find_and_mark_duplicates()
+    if dupes:
+        logger.info(f"Social: дубликатов: {dupes}")
+    logger.info(f"Social: собрано новых постов: {len(results)}")
+    return results
+
+
+def run_collect_tg_comments():
+    """Сбор комментариев из linked discussion-чатов TG (userbot, бесплатно).
+    Запускать ПОСЛЕ сбора постов — комменты мапятся к постам по external_id."""
+    config = load_config()
+    if not config.get("telegram_comments", {}).get("enabled", False):
+        return []
+    init_db()
+    return collect_all_telegram_comments(config.get("telegram_channels", []))
+
+
+def run_report_v2(period: str = "am"):
+    """Новый отчётный слой v2 (RU+UZ HTML + рекомендации) → Telegram-канал.
+    am (08:00) берёт ВЧЕРАШНИЙ полный день; pm (17:30) — сегодня (день в процессе).
+    Опц. report_chat_id в config→reports_v2 переопределяет канал доставки."""
+    import os
+    from datetime import timedelta
+    config = load_config()
+    rep = config.get("reports_v2", {})
+    if not rep.get("enabled", False):
+        logger.info("reports_v2 выключен в config")
+        return
+    reporter_cfg = config.get("reporter", {})
+    bot_token = os.environ.get(reporter_cfg.get("bot_token_env", "REPORTER_BOT_TOKEN"), "")
+    chat_id = rep.get("report_chat_id") or reporter_cfg.get("chat_id", "")
+    if not bot_token or not chat_id:
+        logger.error("report_v2: нет REPORTER_BOT_TOKEN или chat_id")
+        return
+    now = datetime.now(TZ_TASHKENT)
+    date = (now - timedelta(days=1)).strftime("%Y-%m-%d") if period == "am" \
+        else now.strftime("%Y-%m-%d")
+    init_db()
+    return asyncio.run(deliver_report(
+        bot_token, chat_id, date=date, period=period,
+        model=rep.get("model", "claude-haiku-4-5"),
+        public_base_url=rep.get("public_base_url") or None,
+        languages=tuple(rep.get("languages", ["ru", "uz"])),
+    ))
 
 
 def run_pipeline(bot_token: str | None = None, chat_id: str | None = None):

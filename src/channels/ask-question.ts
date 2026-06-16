@@ -37,10 +37,19 @@ export function normalizeOptions(raws: RawOption[]): NormalizedOption[] {
   return raws.map(normalizeOption);
 }
 
+/** A non-answering link button rendered alongside an ask_question card's
+ * answer buttons (e.g. "Открыть чат" on a channel-approval card). */
+export interface UrlButton {
+  label: string;
+  url: string;
+}
+
 export interface AskQuestionPayload {
   type: 'ask_question';
   questionId: string;
   title: string;
   question: string;
   options: NormalizedOption[];
+  /** Optional URL buttons shown in a separate row below the answer buttons. */
+  urlButtons?: UrlButton[];
 }
